@@ -1,0 +1,4 @@
+# Copy this file to terraform.tfvars and fill in your values
+bot_token           = "your-telegram-bot-token"
+s3_bucket_name      = "your-s3-bucket-name"
+dynamodb_table_name = "your-dynamodb-table-name"

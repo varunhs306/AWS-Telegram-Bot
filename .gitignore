@@ -1,0 +1,10 @@
+.terraform/
+terraform.tfstate
+terraform.tfstate.backup
+.terraform.lock.hcl
+tfplan
+.venv/
+
+# Sensitive variables - do not commit
+terraform.tfvars
+.env
