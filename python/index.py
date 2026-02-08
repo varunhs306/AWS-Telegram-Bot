@@ -7,10 +7,11 @@ import time
 from datetime import datetime, timezone
 from decimal import Decimal
 from botocore.exceptions import ClientError
+from logger_config import setup_logger
+from context import RequestContext, log_with_context
 
-# Configure logging
-logger = logging.getLogger()
-logger.setLevel(logging.INFO)
+# Configure structured JSON logging
+logger = setup_logger()
 
 # Initialize AWS clients
 secrets_client = boto3.client('secretsmanager')
@@ -29,10 +30,25 @@ def get_secret(secret_name):
         response = secrets_client.get_secret_value(SecretId=secret_name)
         secret_value = response['SecretString']
         _secrets_cache[secret_name] = secret_value
-        logger.info(f"Successfully retrieved secret: {secret_name}")
+        log_with_context(
+            logging.INFO,
+            "Secret retrieved from Secrets Manager",
+            action="get_secret",
+            secret_name=secret_name,
+            outcome="success",
+            cached=False
+        )
         return secret_value
     except ClientError as e:
-        logger.error(f"Error retrieving secret {secret_name}: {str(e)}", exc_info=True)
+        log_with_context(
+            logging.ERROR,
+            "Failed to retrieve secret",
+            action="get_secret",
+            secret_name=secret_name,
+            outcome="error",
+            error_type=type(e).__name__,
+            error_message=str(e)
+        )
         raise
 
 # Load secrets from environment variable names
@@ -58,61 +74,117 @@ S3_BUCKET_NAME = os.environ.get("S3_BUCKET_NAME", "telegram-bot-files-storage-20
 
 def send_message(chat_id, text, reply_markup=None):
     """Send a message to a Telegram chat with retry logic and optional inline keyboard."""
-    logger.info(f"Sending message to chat_id={chat_id}: {text[:50]}...")
-    
+    log_with_context(
+        logging.INFO,
+        "Sending Telegram message",
+        action="send_telegram_message",
+        chat_id=str(chat_id),
+        message_length=len(text),
+        has_reply_markup=reply_markup is not None
+    )
+
     url = f"{TELEGRAM_API}/sendMessage"
     payload = {
         "chat_id": chat_id,
         "text": text,
         "parse_mode": "Markdown"
     }
-    
+
     if reply_markup:
         payload["reply_markup"] = reply_markup
-    
+
     max_retries = 2
     for attempt in range(max_retries):
         try:
             response = requests.post(url, json=payload, timeout=5)
-            
+
             # Check for errors before raising
             if not response.ok:
                 error_data = response.json()
                 error_msg = error_data.get("description", "Unknown error")
-                logger.error(f"Telegram API error: {error_msg}")
-                logger.error(f"Payload: {payload}")
-                
+                log_with_context(
+                    logging.ERROR,
+                    "Telegram API error",
+                    action="send_telegram_message",
+                    outcome="error",
+                    chat_id=str(chat_id),
+                    telegram_error=error_msg,
+                    http_status=response.status_code
+                )
+
                 # Try without markdown if parse error
                 if "can't parse" in error_msg.lower() or "parse_mode" in error_msg.lower():
-                    logger.warning("Retrying without Markdown parse mode...")
+                    log_with_context(
+                        logging.WARNING,
+                        "Retrying without Markdown parse mode",
+                        action="send_telegram_message",
+                        chat_id=str(chat_id),
+                        retry_without_markdown=True
+                    )
                     payload["parse_mode"] = None
                     response = requests.post(url, json=payload, timeout=5)
                     if response.ok:
                         return response.json()
-                
+
                 return {"ok": False, "error": error_msg}
-            
+
             result = response.json()
-            logger.info(f"Message sent successfully to chat_id={chat_id}")
+            log_with_context(
+                logging.INFO,
+                "Message sent successfully",
+                action="send_telegram_message",
+                outcome="success",
+                chat_id=str(chat_id)
+            )
             return result
-            
+
         except requests.exceptions.Timeout as e:
-            logger.warning(f"Timeout sending message on attempt {attempt + 1}/{max_retries}: {str(e)}")
+            log_with_context(
+                logging.WARNING,
+                "Timeout sending message",
+                action="send_telegram_message",
+                chat_id=str(chat_id),
+                attempt=attempt + 1,
+                max_retries=max_retries,
+                error_message=str(e)
+            )
             if attempt == max_retries - 1:
-                logger.error("All retry attempts exhausted due to timeout")
+                log_with_context(
+                    logging.ERROR,
+                    "All retry attempts exhausted",
+                    action="send_telegram_message",
+                    outcome="error",
+                    chat_id=str(chat_id),
+                    error_type="Timeout"
+                )
                 return {"ok": False, "error": f"Telegram API timeout after {max_retries} attempts"}
-                
+
         except requests.exceptions.RequestException as e:
-            logger.error(f"Error sending message to chat_id={chat_id}: {str(e)}", exc_info=True)
+            log_with_context(
+                logging.ERROR,
+                "Error sending message",
+                action="send_telegram_message",
+                outcome="error",
+                chat_id=str(chat_id),
+                error_type=type(e).__name__,
+                error_message=str(e)
+            )
             return {"ok": False, "error": str(e)}
-    
+
     return {"ok": False, "error": "Failed to send message"}
 
 
 def edit_message(chat_id, message_id, text, reply_markup=None):
     """Edit an existing message."""
-    logger.info(f"Editing message {message_id} in chat_id={chat_id}")
-    
+    log_with_context(
+        logging.INFO,
+        "Editing Telegram message",
+        action="edit_telegram_message",
+        chat_id=str(chat_id),
+        message_id=str(message_id),
+        message_length=len(text)
+    )
+
     url = f"{TELEGRAM_API}/editMessageText"
     payload = {
         "chat_id": chat_id,
@@ -120,37 +192,76 @@ def edit_message(chat_id, message_id, text, reply_markup=None):
         "text": text,
         "parse_mode": "Markdown"
     }
-    
+
     if reply_markup:
         payload["reply_markup"] = reply_markup
-    
+
     try:
         response = requests.post(url, json=payload, timeout=5)
-        
+
         if not response.ok:
             error_data = response.json()
             error_msg = error_data.get("description", "Unknown error")
-            logger.error(f"Telegram API error editing message: {error_msg}")
-            
+
             # If message is not modified, just return success (not an actual error)
             if "message is not modified" in error_msg.lower():
-                logger.info("Message content unchanged, skipping edit")
+                log_with_context(
+                    logging.INFO,
+                    "Message content unchanged, skipping edit",
+                    action="edit_telegram_message",
+                    outcome="skipped",
+                    chat_id=str(chat_id),
+                    message_id=str(message_id)
+                )
                 return {"ok": True}
-            
+
+            log_with_context(
+                logging.ERROR,
+                "Telegram API error editing message",
+                action="edit_telegram_message",
+                outcome="error",
+                chat_id=str(chat_id),
+                message_id=str(message_id),
+                telegram_error=error_msg
+            )
+
             # Try without markdown if parse error
             if "can't parse" in error_msg.lower() or "parse_mode" in error_msg.lower():
-                logger.warning("Retrying edit without Markdown parse mode...")
+                log_with_context(
+                    logging.WARNING,
+                    "Retrying edit without Markdown parse mode",
+                    action="edit_telegram_message",
+                    chat_id=str(chat_id),
+                    retry_without_markdown=True
+                )
                 payload["parse_mode"] = None
                 response = requests.post(url, json=payload, timeout=5)
                 if response.ok:
                     return response.json()
-            
+
             return {"ok": False, "error": error_msg}
-        
+
+        log_with_context(
+            logging.INFO,
+            "Message edited successfully",
+            action="edit_telegram_message",
+            outcome="success",
+            chat_id=str(chat_id),
+            message_id=str(message_id)
+        )
         return response.json()
-        
+
     except Exception as e:
-        logger.error(f"Error editing message: {str(e)}", exc_info=True)
+        log_with_context(
+            logging.ERROR,
+            "Error editing message",
+            action="edit_telegram_message",
+            outcome="error",
+            chat_id=str(chat_id),
+            message_id=str(message_id),
+            error_type=type(e).__name__,
+            error_message=str(e)
+        )
         return {"ok": False, "error": str(e)}
 
 
@@ -161,16 +272,24 @@ def answer_callback_query(callback_query_id, text=None, show_alert=False):
         "callback_query_id": callback_query_id,
         "show_alert": show_alert
     }
-    
+
     if text:
         payload["text"] = text
-    
+
     try:
         response = requests.post(url, json=payload, timeout=5)
         response.raise_for_status()
         return response.json()
     except Exception as e:
-        logger.error(f"Error answering callback query: {str(e)}", exc_info=True)
+        log_with_context(
+            logging.ERROR,
+            "Error answering callback query",
+            action="answer_callback_query",
+            outcome="error",
+            callback_query_id=callback_query_id,
+            error_type=type(e).__name__,
+            error_message=str(e)
+        )
         return {"ok": False}
 
 
@@ -247,7 +366,12 @@ def download_telegram_file(telegram_file_id):
     2. Download file content from Telegram file server
     Returns: (file_bytes, file_path) or (None, None) on error
     """
-    logger.info(f"Downloading file from Telegram: {telegram_file_id}")
+    log_with_context(
+        logging.INFO,
+        "Downloading file from Telegram",
+        action="download_telegram_file",
+        telegram_file_id=telegram_file_id
+    )
 
     try:
         # Step 1: Get file path from Telegram
@@ -257,12 +381,25 @@ def download_telegram_file(telegram_file_id):
 
         result = response.json()
         if not result.get("ok"):
-            logger.error(f"getFile API failed: {result}")
+            log_with_context(
+                logging.ERROR,
+                "getFile API failed",
+                action="download_telegram_file",
+                outcome="error",
+                telegram_file_id=telegram_file_id,
+                api_response=str(result)
+            )
             return (None, None)
 
         file_path = result.get("result", {}).get("file_path")
         if not file_path:
-            logger.error("No file_path in getFile response")
+            log_with_context(
+                logging.ERROR,
+                "No file_path in getFile response",
+                action="download_telegram_file",
+                outcome="error",
+                telegram_file_id=telegram_file_id
+            )
             return (None, None)
 
         # Step 2: Download the file content
@@ -271,20 +408,53 @@ def download_telegram_file(telegram_file_id):
         file_response = requests.get(download_url, timeout=30)
         file_response.raise_for_status()
 
-        logger.info(f"File downloaded successfully, size: {len(file_response.content)} bytes")
+        file_size_bytes = len(file_response.content)
+        log_with_context(
+            logging.INFO,
+            "File downloaded successfully",
+            action="download_telegram_file",
+            outcome="success",
+            telegram_file_id=telegram_file_id,
+            file_size_bytes=file_size_bytes,
+            file_path=file_path
+        )
         return (file_response.content, file_path)
 
     except requests.exceptions.Timeout as e:
-        logger.error(f"Timeout downloading file from Telegram: {str(e)}")
+        log_with_context(
+            logging.ERROR,
+            "Timeout downloading file from Telegram",
+            action="download_telegram_file",
+            outcome="error",
+            telegram_file_id=telegram_file_id,
+            error_type="Timeout",
+            error_message=str(e)
+        )
         return (None, None)
     except requests.exceptions.RequestException as e:
-        logger.error(f"Error downloading file from Telegram: {str(e)}", exc_info=True)
+        log_with_context(
+            logging.ERROR,
+            "Error downloading file from Telegram",
+            action="download_telegram_file",
+            outcome="error",
+            telegram_file_id=telegram_file_id,
+            error_type=type(e).__name__,
+            error_message=str(e)
+        )
         return (None, None)
 
 
 def upload_to_s3(file_bytes, s3_key, content_type="application/octet-stream"):
     """Upload file bytes to S3 bucket."""
-    logger.info(f"Uploading to S3: {s3_key}, size: {len(file_bytes)} bytes")
+    log_with_context(
+        logging.INFO,
+        "Uploading to S3",
+        action="s3_upload",
+        s3_bucket=S3_BUCKET_NAME,
+        s3_key=s3_key,
+        file_size_bytes=len(file_bytes),
+        content_type=content_type
+    )
 
     try:
         s3_client.put_object(
@@ -293,16 +463,38 @@ def upload_to_s3(file_bytes, s3_key, content_type="application/octet-stream"):
             Body=file_bytes,
             ContentType=content_type
         )
-        logger.info(f"File uploaded successfully to S3: {s3_key}")
+        log_with_context(
+            logging.INFO,
+            "File uploaded successfully to S3",
+            action="s3_upload",
+            outcome="success",
+            s3_bucket=S3_BUCKET_NAME,
+            s3_key=s3_key
+        )
         return True
     except Exception as e:
-        logger.error(f"Error uploading to S3: {str(e)}", exc_info=True)
+        log_with_context(
+            logging.ERROR,
+            "Error uploading to S3",
+            action="s3_upload",
+            outcome="error",
+            s3_bucket=S3_BUCKET_NAME,
+            s3_key=s3_key,
+            error_type=type(e).__name__,
+            error_message=str(e)
+        )
         return False
 
 
 def list_user_files_from_s3(user_id):
     """List all files for a user from S3 bucket."""
-    logger.info(f"Listing files from S3 for user_id={user_id}")
+    log_with_context(
+        logging.INFO,
+        "Listing files from S3",
+        action="s3_list_files",
+        s3_bucket=S3_BUCKET_NAME,
+        user_id=str(user_id)
+    )
 
     try:
         prefix = f"{user_id}/"
@@ -316,7 +508,7 @@ def list_user_files_from_s3(user_id):
             key = obj.get("Key", "")
             # Extract filename from key (user_id/file_type_timestamp_filename)
             s3_filename = key.replace(prefix, "")
-            
+
             # Remove file_type_timestamp_ prefix to get original filename
             # Format: photo_1234567890_original.jpg -> original.jpg
             parts = s3_filename.split('_', 2)  # Split into [file_type, timestamp, original_name]
@@ -324,7 +516,7 @@ def list_user_files_from_s3(user_id):
                 clean_filename = parts[2]  # Get original filename
             else:
                 clean_filename = s3_filename  # Fallback if format unexpected
-            
+
             files.append({
                 "s3_key": key,
                 "file_name": clean_filename,
@@ -332,11 +524,28 @@ def list_user_files_from_s3(user_id):
                 "last_modified": obj.get("LastModified")
             })
 
-        logger.info(f"Found {len(files)} files for user_id={user_id}")
+        log_with_context(
+            logging.INFO,
+            "Files listed from S3",
+            action="s3_list_files",
+            outcome="success",
+            s3_bucket=S3_BUCKET_NAME,
+            user_id=str(user_id),
+            files_count=len(files)
+        )
         return files
 
     except Exception as e:
-        logger.error(f"Error listing files from S3: {str(e)}", exc_info=True)
+        log_with_context(
+            logging.ERROR,
+            "Error listing files from S3",
+            action="s3_list_files",
+            outcome="error",
+            s3_bucket=S3_BUCKET_NAME,
+            user_id=str(user_id),
+            error_type=type(e).__name__,
+            error_message=str(e)
+        )
         return []
 
 
@@ -348,15 +557,42 @@ def generate_presigned_url(s3_key, expiration=3600):
             Params={"Bucket": S3_BUCKET_NAME, "Key": s3_key},
             ExpiresIn=expiration
         )
+        log_with_context(
+            logging.INFO,
+            "Presigned URL generated",
+            action="generate_presigned_url",
+            outcome="success",
+            s3_bucket=S3_BUCKET_NAME,
+            s3_key=s3_key,
+            expiration_seconds=expiration
+        )
         return url
     except Exception as e:
-        logger.error(f"Error generating presigned URL: {str(e)}", exc_info=True)
+        log_with_context(
+            logging.ERROR,
+            "Error generating presigned URL",
+            action="generate_presigned_url",
+            outcome="error",
+            s3_bucket=S3_BUCKET_NAME,
+            s3_key=s3_key,
+            error_type=type(e).__name__,
+            error_message=str(e)
+        )
         return None
 
 
 def handle_file_upload(chat_id, user_id, username, file_type, file_info):
     """Handle file upload from user."""
-    logger.info(f"Handling file upload for user_id={user_id}, file_type={file_type}")
+    log_with_context(
+        logging.INFO,
+        "Handling file upload",
+        action="handle_file_upload",
+        user_id=str(user_id),
+        chat_id=str(chat_id),
+        file_type=file_type,
+        file_name=file_info.get("file_name", "unknown"),
+        file_size_bytes=file_info.get("file_size", 0)
+    )
 
     # Send progress message and get message_id
     progress_msg = send_message(chat_id, "Uploading file...")
@@ -365,9 +601,18 @@ def handle_file_upload(chat_id, user_id, username, file_type, file_info):
     # Download file from Telegram
     if message_id:
         edit_message(chat_id, message_id, "Downloading from Telegram...")
-    
+
     file_bytes, _ = download_telegram_file(file_info["telegram_file_id"])
     if not file_bytes:
+        log_with_context(
+            logging.ERROR,
+            "File upload failed at download stage",
+            action="handle_file_upload",
+            outcome="error",
+            user_id=str(user_id),
+            file_type=file_type,
+            stage="download"
+        )
         if message_id:
             edit_message(chat_id, message_id, "Failed to download file from Telegram. Please try again.")
         else:
@@ -387,8 +632,18 @@ def handle_file_upload(chat_id, user_id, username, file_type, file_info):
     # Upload to S3
     if message_id:
         edit_message(chat_id, message_id, "Uploading to storage...")
-    
+
     if not upload_to_s3(file_bytes, s3_key, content_type):
+        log_with_context(
+            logging.ERROR,
+            "File upload failed at S3 stage",
+            action="handle_file_upload",
+            outcome="error",
+            user_id=str(user_id),
+            file_type=file_type,
+            s3_key=s3_key,
+            stage="s3_upload"
+        )
         if message_id:
             edit_message(chat_id, message_id, "Failed to upload file to storage. Please try again.")
         else:
@@ -397,13 +652,24 @@ def handle_file_upload(chat_id, user_id, username, file_type, file_info):
 
     # Success message
     file_size_kb = file_info.get("file_size", 0) / 1024
+    log_with_context(
+        logging.INFO,
+        "File upload completed successfully",
+        action="handle_file_upload",
+        outcome="success",
+        user_id=str(user_id),
+        file_type=file_type,
+        s3_key=s3_key,
+        file_size_kb=file_size_kb
+    )
+
     success_message = (
         f"*File Uploaded Successfully*\n\n"
         f"Name: `{file_info.get('file_name')}`\n"
         f"Size: {file_size_kb:.1f} KB\n\n"
         f"Use `/files` to see all your files."
     )
-    
+
     if message_id:
         edit_message(chat_id, message_id, success_message)
     else:
@@ -412,22 +678,32 @@ def handle_file_upload(chat_id, user_id, username, file_type, file_info):
 
 def handle_files_command(chat_id, user_id, page=1, message_id=None, edit_mode=False):
     """Handle /files command - list user's uploaded files from S3 with inline buttons."""
-    logger.info(f"Handling /files command for user_id={user_id}, page={page}, edit_mode={edit_mode}, message_id={message_id}")
+    log_with_context(
+        logging.INFO,
+        "Handling /files command",
+        action="handle_files_command",
+        user_id=str(user_id),
+        chat_id=str(chat_id),
+        page=page,
+        edit_mode=edit_mode
+    )
 
     try:
-        logger.info(f"Calling list_user_files_from_s3 for user_id={user_id}")
         files = list_user_files_from_s3(user_id)
-        logger.info(f"Retrieved {len(files)} files from S3")
 
         if not files:
             msg = "You haven't uploaded any files yet.\n\nSimply send me a photo, video, or document to upload it!"
-            logger.info(f"No files found, sending message: {msg[:50]}")
+            log_with_context(
+                logging.INFO,
+                "No files found for user",
+                action="handle_files_command",
+                outcome="no_files",
+                user_id=str(user_id)
+            )
             if edit_mode and message_id:
-                result = edit_message(chat_id, message_id, msg)
-                logger.info(f"Edit result: {result}")
+                edit_message(chat_id, message_id, msg)
             else:
-                result = send_message(chat_id, msg)
-                logger.info(f"Send result: {result}")
+                send_message(chat_id, msg)
             return True
 
         # Sort by last_modified (newest first) - #1 is always the latest upload
@@ -437,7 +713,7 @@ def handle_files_command(chat_id, user_id, page=1, message_id=None, edit_mode=Fa
         items_per_page = 5
         total_pages = (len(files) + items_per_page - 1) // items_per_page
         page = max(1, min(page, total_pages))
-        
+
         start_idx = (page - 1) * items_per_page
         end_idx = min(start_idx + items_per_page, len(files))
         page_files = files[start_idx:end_idx]
@@ -456,7 +732,7 @@ def handle_files_command(chat_id, user_id, page=1, message_id=None, edit_mode=Fa
 
         # Create inline keyboard with file action buttons
         buttons = []
-        
+
         # Add buttons for each file on this page
         for idx in range(start_idx + 1, end_idx + 1):
             buttons.append([
@@ -464,7 +740,7 @@ def handle_files_command(chat_id, user_id, page=1, message_id=None, edit_mode=Fa
                 {"text": "Scan", "callback_data": f"scan_{idx}"},
                 {"text": "Delete", "callback_data": f"delete_confirm_{idx}"}
             ])
-        
+
         # Add pagination buttons if needed
         if total_pages > 1:
             nav_buttons = []
@@ -474,24 +750,40 @@ def handle_files_command(chat_id, user_id, page=1, message_id=None, edit_mode=Fa
             if page < total_pages:
                 nav_buttons.append({"text": "Next >", "callback_data": f"files_page_{page+1}"})
             buttons.append(nav_buttons)
-        
+
         # Add refresh button
         buttons.append([{"text": "Refresh", "callback_data": "files_refresh"}])
 
         keyboard = create_inline_keyboard(buttons)
-        logger.info(f"Built message with {len(buttons)} button rows, sending/editing...")
-        
+
+        log_with_context(
+            logging.INFO,
+            "Files list prepared",
+            action="handle_files_command",
+            outcome="success",
+            user_id=str(user_id),
+            total_files=len(files),
+            page=page,
+            total_pages=total_pages
+        )
+
         if edit_mode and message_id:
-            result = edit_message(chat_id, message_id, message, reply_markup=keyboard)
-            logger.info(f"Edit message result: {result}")
+            edit_message(chat_id, message_id, message, reply_markup=keyboard)
         else:
-            result = send_message(chat_id, message, reply_markup=keyboard)
-            logger.info(f"Send message result: {result}")
-        
+            send_message(chat_id, message, reply_markup=keyboard)
+
         return True
-    
+
     except Exception as e:
-        logger.error(f"Error in handle_files_command: {str(e)}", exc_info=True)
+        log_with_context(
+            logging.ERROR,
+            "Error in handle_files_command",
+            action="handle_files_command",
+            outcome="error",
+            user_id=str(user_id),
+            error_type=type(e).__name__,
+            error_message=str(e)
+        )
         error_msg = f"Error loading files: {str(e)}"
         if edit_mode and message_id:
             edit_message(chat_id, message_id, error_msg)
@@ -502,9 +794,24 @@ def handle_files_command(chat_id, user_id, page=1, message_id=None, edit_mode=Fa
 
 def handle_getfile_command(chat_id, user_id, index_str):
     """Handle /getfile command - retrieve a specific file."""
-    logger.info(f"Handling /getfile command for user_id={user_id}, index={index_str}")
+    log_with_context(
+        logging.INFO,
+        "Handling /getfile command",
+        action="handle_getfile_command",
+        user_id=str(user_id),
+        chat_id=str(chat_id),
+        file_index=index_str
+    )
 
     if not index_str or not index_str.strip().isdigit():
+        log_with_context(
+            logging.WARNING,
+            "Invalid file index provided",
+            action="handle_getfile_command",
+            outcome="invalid_input",
+            user_id=str(user_id),
+            file_index=index_str
+        )
         send_message(
             chat_id,
             "Please provide a valid file number!\n\n"
@@ -525,6 +832,15 @@ def handle_getfile_command(chat_id, user_id, index_str):
     files.sort(key=lambda x: x.get("last_modified") or "", reverse=True)
 
     if index < 1 or index > len(files):
+        log_with_context(
+            logging.WARNING,
+            "File index out of range",
+            action="handle_getfile_command",
+            outcome="index_out_of_range",
+            user_id=str(user_id),
+            file_index=index,
+            total_files=len(files)
+        )
         send_message(
             chat_id,
             f"Invalid number! Please choose between 1 and {len(files)}.\n\n"
@@ -542,6 +858,16 @@ def handle_getfile_command(chat_id, user_id, index_str):
     if not presigned_url:
         send_message(chat_id, "Failed to generate download link. Please try again.")
         return
+
+    log_with_context(
+        logging.INFO,
+        "Download link generated",
+        action="handle_getfile_command",
+        outcome="success",
+        user_id=str(user_id),
+        file_index=index,
+        s3_key=s3_key
+    )
 
     send_message(
         chat_id,
@@ -564,16 +890,30 @@ def scan_file_with_virustotal(file_bytes, filename):
         # Calculate file hash to check if already scanned
         import hashlib
         file_hash = hashlib.sha256(file_bytes).hexdigest()
-        logger.info(f"File SHA256: {file_hash}")
+
+        log_with_context(
+            logging.INFO,
+            "Scanning file with VirusTotal",
+            action="virustotal_scan_file",
+            filename=filename,
+            file_hash=file_hash,
+            file_size_bytes=len(file_bytes)
+        )
 
         # Check if file already exists in VirusTotal
         check_url = f"{VIRUSTOTAL_API}/files/{file_hash}"
-        logger.info(f"Checking if file already scanned: {filename}")
         check_response = requests.get(check_url, headers=headers, timeout=10)
-        
+
         if check_response.status_code == 200:
             # File already scanned, use existing results
-            logger.info(f"File already exists in VirusTotal, using cached results")
+            log_with_context(
+                logging.INFO,
+                "File already exists in VirusTotal, using cached results",
+                action="virustotal_scan_file",
+                outcome="cached",
+                filename=filename,
+                file_hash=file_hash
+            )
             existing_data = check_response.json()
             stats = existing_data['data']['attributes']['last_analysis_stats']
             return {
@@ -588,40 +928,77 @@ def scan_file_with_virustotal(file_bytes, filename):
             }
 
         # File not found, upload for scanning (only once)
-        logger.info(f"Uploading NEW file to VirusTotal: {filename}")
+        log_with_context(
+            logging.INFO,
+            "Uploading new file to VirusTotal",
+            action="virustotal_scan_file",
+            filename=filename,
+            file_hash=file_hash
+        )
         upload_url = f"{VIRUSTOTAL_API}/files"
         files = {
             "file": (filename, file_bytes)
         }
-        
+
         upload_response = requests.post(upload_url, headers=headers, files=files, timeout=30)
         upload_response.raise_for_status()
 
         upload_result = upload_response.json()
         analysis_id = upload_result['data']['id']
-        logger.info(f"Upload successful, analysis ID: {analysis_id}")
+
+        log_with_context(
+            logging.INFO,
+            "File uploaded to VirusTotal successfully",
+            action="virustotal_scan_file",
+            filename=filename,
+            analysis_id=analysis_id
+        )
 
         # Poll for analysis results (max 40 seconds, checking every 8 seconds)
         analysis_url = f"{VIRUSTOTAL_API}/analyses/{analysis_id}"
         max_attempts = 5
         wait_time = 8  # seconds between polls
-        
+
         for attempt in range(max_attempts):
             time.sleep(wait_time)
 
-            logger.info(f"Polling scan results (attempt {attempt + 1}/{max_attempts})")
+            log_with_context(
+                logging.INFO,
+                "Polling VirusTotal scan results",
+                action="virustotal_scan_file",
+                analysis_id=analysis_id,
+                attempt=attempt + 1,
+                max_attempts=max_attempts
+            )
             analysis_response = requests.get(analysis_url, headers=headers, timeout=10)
-            
+
             if analysis_response.status_code != 200:
-                logger.warning(f"Poll attempt {attempt + 1} failed with status {analysis_response.status_code}")
+                log_with_context(
+                    logging.WARNING,
+                    "Poll attempt failed",
+                    action="virustotal_scan_file",
+                    analysis_id=analysis_id,
+                    attempt=attempt + 1,
+                    http_status=analysis_response.status_code
+                )
                 continue
-                
+
             analysis_data = analysis_response.json()
             status = analysis_data['data']['attributes']['status']
-            logger.info(f"Analysis status: {status}")
 
             if status == 'completed':
                 stats = analysis_data['data']['attributes']['stats']
+                log_with_context(
+                    logging.INFO,
+                    "VirusTotal scan completed",
+                    action="virustotal_scan_file",
+                    outcome="success",
+                    filename=filename,
+                    file_hash=file_hash,
+                    malicious_count=stats.get('malicious', 0),
+                    suspicious_count=stats.get('suspicious', 0),
+                    cached=False
+                )
                 return {
                     "success": True,
                     "malicious": stats.get('malicious', 0),
@@ -634,14 +1011,29 @@ def scan_file_with_virustotal(file_bytes, filename):
                 }
 
         # Timeout waiting for results
-        logger.warning(f"Scan timeout after {max_attempts * wait_time} seconds")
+        log_with_context(
+            logging.WARNING,
+            "VirusTotal scan timeout",
+            action="virustotal_scan_file",
+            outcome="timeout",
+            filename=filename,
+            timeout_seconds=max_attempts * wait_time
+        )
         return {
             "success": False,
             "error": "Scan timeout - analysis still in progress. Try checking again in a few minutes."
         }
 
     except requests.exceptions.RequestException as e:
-        logger.error(f"VirusTotal API error: {str(e)}", exc_info=True)
+        log_with_context(
+            logging.ERROR,
+            "VirusTotal API error",
+            action="virustotal_scan_file",
+            outcome="error",
+            filename=filename,
+            error_type=type(e).__name__,
+            error_message=str(e)
+        )
         return {
             "success": False,
             "error": f"API error: {str(e)}"
@@ -659,41 +1051,77 @@ def scan_url_with_virustotal(url):
         }
 
         # Submit URL for scanning
-        logger.info(f"Submitting URL to VirusTotal: {url}")
+        log_with_context(
+            logging.INFO,
+            "Submitting URL to VirusTotal",
+            action="virustotal_scan_url",
+            url=url
+        )
         submit_url = f"{VIRUSTOTAL_API}/urls"
         data = {"url": url}
-        
+
         submit_response = requests.post(submit_url, headers=headers, data=data, timeout=10)
         submit_response.raise_for_status()
 
         submit_result = submit_response.json()
         analysis_id = submit_result['data']['id']
-        logger.info(f"URL submitted, analysis ID: {analysis_id}")
+
+        log_with_context(
+            logging.INFO,
+            "URL submitted to VirusTotal",
+            action="virustotal_scan_url",
+            url=url,
+            analysis_id=analysis_id
+        )
 
         # Poll for analysis results (max 40 seconds)
         analysis_url = f"{VIRUSTOTAL_API}/analyses/{analysis_id}"
         max_attempts = 5
         wait_time = 8
-        
+
         for attempt in range(max_attempts):
             time.sleep(wait_time)
 
-            logger.info(f"Polling URL scan results (attempt {attempt + 1}/{max_attempts})")
+            log_with_context(
+                logging.INFO,
+                "Polling VirusTotal URL scan results",
+                action="virustotal_scan_url",
+                analysis_id=analysis_id,
+                attempt=attempt + 1,
+                max_attempts=max_attempts
+            )
             analysis_response = requests.get(analysis_url, headers=headers, timeout=10)
-            
+
             if analysis_response.status_code != 200:
-                logger.warning(f"Poll attempt {attempt + 1} failed with status {analysis_response.status_code}")
+                log_with_context(
+                    logging.WARNING,
+                    "URL scan poll attempt failed",
+                    action="virustotal_scan_url",
+                    analysis_id=analysis_id,
+                    attempt=attempt + 1,
+                    http_status=analysis_response.status_code
+                )
                 continue
-                
+
             analysis_data = analysis_response.json()
             status = analysis_data['data']['attributes']['status']
-            logger.info(f"URL analysis status: {status}")
 
             if status == 'completed':
                 stats = analysis_data['data']['attributes']['stats']
                 # Get URL identifier for report link
                 import base64
                 url_id = base64.urlsafe_b64encode(url.encode()).decode().strip('=')
+
+                log_with_context(
+                    logging.INFO,
+                    "VirusTotal URL scan completed",
+                    action="virustotal_scan_url",
+                    outcome="success",
+                    url=url,
+                    malicious_count=stats.get('malicious', 0),
+                    suspicious_count=stats.get('suspicious', 0)
+                )
+
                 return {
                     "success": True,
                     "malicious": stats.get('malicious', 0),
@@ -706,14 +1134,29 @@ def scan_url_with_virustotal(url):
                 }
 
         # Timeout waiting for results
-        logger.warning(f"URL scan timeout after {max_attempts * wait_time} seconds")
+        log_with_context(
+            logging.WARNING,
+            "VirusTotal URL scan timeout",
+            action="virustotal_scan_url",
+            outcome="timeout",
+            url=url,
+            timeout_seconds=max_attempts * wait_time
+        )
         return {
             "success": False,
             "error": "Scan timeout - analysis still in progress. Try again in a few minutes."
         }
 
     except requests.exceptions.RequestException as e:
-        logger.error(f"VirusTotal URL scan error: {str(e)}", exc_info=True)
+        log_with_context(
+            logging.ERROR,
+            "VirusTotal URL scan error",
+            action="virustotal_scan_url",
+            outcome="error",
+            url=url,
+            error_type=type(e).__name__,
+            error_message=str(e)
+        )
         return {
             "success": False,
             "error": f"API error: {str(e)}"
@@ -777,7 +1220,15 @@ def format_scan_results(scan_result, filename_or_url, file_index=None):
 
 def save_user_data(user_id, username, data):
     """Save user data to DynamoDB."""
-    logger.info(f"Saving data for user_id={user_id}, username={username}")
+    log_with_context(
+        logging.INFO,
+        "Saving user data to DynamoDB",
+        action="dynamodb_save_data",
+        dynamodb_table=TABLE_NAME,
+        user_id=str(user_id),
+        username=username,
+        data_length=len(data)
+    )
     try:
         timestamp = int(datetime.now(timezone.utc).timestamp() * 1000)  # milliseconds
         item = {
@@ -787,35 +1238,82 @@ def save_user_data(user_id, username, data):
             "data": data,
             "created_at": datetime.now(timezone.utc).isoformat()
         }
-        
+
         table.put_item(Item=item)
-        logger.info(f"Data saved successfully for user_id={user_id}, timestamp={timestamp}")
+        log_with_context(
+            logging.INFO,
+            "Data saved successfully to DynamoDB",
+            action="dynamodb_save_data",
+            outcome="success",
+            dynamodb_table=TABLE_NAME,
+            user_id=str(user_id),
+            item_timestamp=timestamp
+        )
         return True
     except Exception as e:
-        logger.error(f"Error saving data for user_id={user_id}: {str(e)}", exc_info=True)
+        log_with_context(
+            logging.ERROR,
+            "Error saving data to DynamoDB",
+            action="dynamodb_save_data",
+            outcome="error",
+            dynamodb_table=TABLE_NAME,
+            user_id=str(user_id),
+            error_type=type(e).__name__,
+            error_message=str(e)
+        )
         return False
 
 
 def get_user_data(user_id):
     """Retrieve all data for a specific user from DynamoDB."""
-    logger.info(f"Retrieving data for user_id={user_id}")
+    log_with_context(
+        logging.INFO,
+        "Retrieving user data from DynamoDB",
+        action="dynamodb_get_data",
+        dynamodb_table=TABLE_NAME,
+        user_id=str(user_id)
+    )
     try:
         response = table.query(
             KeyConditionExpression="user_id = :uid",
             ExpressionAttributeValues={":uid": str(user_id)},
         )
-        
+
         items = response.get("Items", [])
-        logger.info(f"Retrieved {len(items)} items for user_id={user_id}")
+        log_with_context(
+            logging.INFO,
+            "Data retrieved from DynamoDB",
+            action="dynamodb_get_data",
+            outcome="success",
+            dynamodb_table=TABLE_NAME,
+            user_id=str(user_id),
+            items_count=len(items)
+        )
         return items
     except Exception as e:
-        logger.error(f"Error retrieving data for user_id={user_id}: {str(e)}", exc_info=True)
+        log_with_context(
+            logging.ERROR,
+            "Error retrieving data from DynamoDB",
+            action="dynamodb_get_data",
+            outcome="error",
+            dynamodb_table=TABLE_NAME,
+            user_id=str(user_id),
+            error_type=type(e).__name__,
+            error_message=str(e)
+        )
         return []
 
 
 def delete_user_data(user_id, timestamp):
     """Delete a specific data entry for a user."""
-    logger.info(f"Deleting data for user_id={user_id}, timestamp={timestamp}")
+    log_with_context(
+        logging.INFO,
+        "Deleting user data from DynamoDB",
+        action="dynamodb_delete_data",
+        dynamodb_table=TABLE_NAME,
+        user_id=str(user_id),
+        item_timestamp=int(timestamp)
+    )
     try:
         table.delete_item(
             Key={
@@ -823,16 +1321,39 @@ def delete_user_data(user_id, timestamp):
                 "timestamp": int(timestamp)
             }
         )
-        logger.info(f"Data deleted successfully for user_id={user_id}, timestamp={timestamp}")
+        log_with_context(
+            logging.INFO,
+            "Data deleted successfully from DynamoDB",
+            action="dynamodb_delete_data",
+            outcome="success",
+            dynamodb_table=TABLE_NAME,
+            user_id=str(user_id),
+            item_timestamp=int(timestamp)
+        )
         return True
     except Exception as e:
-        logger.error(f"Error deleting data for user_id={user_id}: {str(e)}", exc_info=True)
+        log_with_context(
+            logging.ERROR,
+            "Error deleting data from DynamoDB",
+            action="dynamodb_delete_data",
+            outcome="error",
+            dynamodb_table=TABLE_NAME,
+            user_id=str(user_id),
+            error_type=type(e).__name__,
+            error_message=str(e)
+        )
         return False
 
 
 def handle_start_command(chat_id, username):
     """Handle /start command with interactive buttons."""
-    logger.info(f"Handling /start command for chat_id={chat_id}, username={username}")
+    log_with_context(
+        logging.INFO,
+        "Handling /start command",
+        action="handle_start_command",
+        chat_id=str(chat_id),
+        username=username
+    )
     welcome_message = f"""
 *Welcome to AWS File Manager Bot*
 
@@ -840,7 +1361,7 @@ Hello @{username}! I can help you store and retrieve your data and files.
 
 Choose an action below or use commands:
     """
-    
+
     buttons = [
         [{"text": "View My Files", "callback_data": "files_refresh"}],
         [
@@ -850,7 +1371,7 @@ Choose an action below or use commands:
         [{"text": "Scan URL", "callback_data": "action_scanurl"}],
         [{"text": "Help & Commands", "callback_data": "menu_help"}]
     ]
-    
+
     keyboard = create_inline_keyboard(buttons)
     send_message(chat_id, welcome_message, reply_markup=keyboard)
 
@@ -911,39 +1432,76 @@ def handle_menu_command(chat_id, user_id):
 
 def handle_save_command(chat_id, user_id, username, data):
     """Handle /save command."""
-    logger.info(f"Handling /save command for user_id={user_id}, data length={len(data)}")
-    
+    log_with_context(
+        logging.INFO,
+        "Handling /save command",
+        action="handle_save_command",
+        user_id=str(user_id),
+        chat_id=str(chat_id),
+        data_length=len(data)
+    )
+
     if not data or data.strip() == "":
-        logger.warning(f"Empty data provided by user_id={user_id}")
+        log_with_context(
+            logging.WARNING,
+            "Empty data provided for save command",
+            action="handle_save_command",
+            outcome="empty_data",
+            user_id=str(user_id)
+        )
         send_message(chat_id, "Please provide some data to save!\n\nUsage: `/save your data here`")
         return
-    
+
     success = save_user_data(user_id, username, data.strip())
-    
+
     if success:
-        logger.info(f"Data saved successfully for user_id={user_id}")
+        log_with_context(
+            logging.INFO,
+            "Save command completed successfully",
+            action="handle_save_command",
+            outcome="success",
+            user_id=str(user_id)
+        )
         send_message(chat_id, f"*Data Saved Successfully*\n\n*Your data:*\n`{data.strip()}`")
     else:
-        logger.error(f"Failed to save data for user_id={user_id}")
+        log_with_context(
+            logging.ERROR,
+            "Save command failed",
+            action="handle_save_command",
+            outcome="error",
+            user_id=str(user_id)
+        )
         send_message(chat_id, "Failed to save data. Please try again later.")
 
 
 def handle_list_command(chat_id, user_id):
     """Handle /list command."""
-    logger.info(f"Handling /list command for user_id={user_id}")
-    
+    log_with_context(
+        logging.INFO,
+        "Handling /list command",
+        action="handle_list_command",
+        user_id=str(user_id),
+        chat_id=str(chat_id)
+    )
+
     items = get_user_data(user_id)
-    
+
     if not items:
-        logger.info(f"No data found for user_id={user_id}")
+        log_with_context(
+            logging.INFO,
+            "No saved data found for user",
+            action="handle_list_command",
+            outcome="no_data",
+            user_id=str(user_id)
+        )
         send_message(chat_id, "You don't have any saved data yet.\n\nUse `/save <data>` to store something!")
         return
-    
+
     # Sort by timestamp (newest first)
     items.sort(key=lambda x: x.get("timestamp", 0), reverse=True)
-    
+
     message = f"*Your Saved Data ({len(items)} items):*\n\n"
-    
+
     for idx, item in enumerate(items, 1):
         timestamp = item.get("timestamp", 0)
         data = item.get("data", "")
@@ -956,7 +1514,14 @@ def handle_list_command(chat_id, user_id):
             dt = datetime.fromtimestamp(timestamp_value / 1000)
             date_str = dt.strftime("%Y-%m-%d %H:%M")
         except Exception as e:
-            logger.warning(f"Failed to parse timestamp {timestamp}: {str(e)}")
+            log_with_context(
+                logging.WARNING,
+                "Failed to parse timestamp",
+                action="handle_list_command",
+                user_id=str(user_id),
+                timestamp=str(timestamp),
+                error_message=str(e)
+            )
             # Fallback to created_at if available
             try:
                 if created_at:
@@ -966,60 +1531,118 @@ def handle_list_command(chat_id, user_id):
                     date_str = "Unknown date"
             except:
                 date_str = "Unknown date"
-        
+
         message += f"`{idx}.` *{date_str}*\n"
         message += f"   {data[:100]}{'...' if len(data) > 100 else ''}\n\n"
-    
+
     message += f"\nUse `/delete <number>` to remove an entry"
-    
-    logger.info(f"Sending {len(items)} items to user_id={user_id}")
+
+    log_with_context(
+        logging.INFO,
+        "List command completed",
+        action="handle_list_command",
+        outcome="success",
+        user_id=str(user_id),
+        items_count=len(items)
+    )
     send_message(chat_id, message)
 
 
 def handle_delete_command(chat_id, user_id, index_str):
     """Handle /delete command."""
-    logger.info(f"Handling /delete command for user_id={user_id}, index={index_str}")
-    
+    log_with_context(
+        logging.INFO,
+        "Handling /delete command",
+        action="handle_delete_command",
+        user_id=str(user_id),
+        chat_id=str(chat_id),
+        index=index_str
+    )
+
     if not index_str or not index_str.strip().isdigit():
-        logger.warning(f"Invalid index provided by user_id={user_id}: {index_str}")
+        log_with_context(
+            logging.WARNING,
+            "Invalid index provided for delete",
+            action="handle_delete_command",
+            outcome="invalid_input",
+            user_id=str(user_id),
+            index=index_str
+        )
         send_message(chat_id, "Please provide a valid number!\n\nUsage: `/delete <number>`\n\nUse `/list` to see your data with numbers.")
         return
-    
+
     index = int(index_str.strip())
-    
+
     # Get user's data
     items = get_user_data(user_id)
-    
+
     if not items:
-        logger.info(f"No data to delete for user_id={user_id}")
+        log_with_context(
+            logging.INFO,
+            "No data to delete",
+            action="handle_delete_command",
+            outcome="no_data",
+            user_id=str(user_id)
+        )
         send_message(chat_id, "You don't have any saved data to delete.")
         return
-    
+
     # Sort by timestamp (newest first) to match /list order
     items.sort(key=lambda x: x.get("timestamp", 0), reverse=True)
-    
+
     if index < 1 or index > len(items):
-        logger.warning(f"Index out of range for user_id={user_id}: {index}")
+        log_with_context(
+            logging.WARNING,
+            "Index out of range for delete",
+            action="handle_delete_command",
+            outcome="index_out_of_range",
+            user_id=str(user_id),
+            index=index,
+            total_items=len(items)
+        )
         send_message(chat_id, f"Invalid number! Please choose between 1 and {len(items)}.\n\nUse `/list` to see your data.")
         return
-    
+
     # Get the item to delete (index-1 because list is 0-indexed)
     item_to_delete = items[index - 1]
     timestamp = item_to_delete.get("timestamp")
     data = item_to_delete.get("data", "")
-    
+
     success = delete_user_data(user_id, timestamp)
-    
+
     if success:
-        logger.info(f"Data deleted successfully for user_id={user_id}, index={index}")
+        log_with_context(
+            logging.INFO,
+            "Delete command completed successfully",
+            action="handle_delete_command",
+            outcome="success",
+            user_id=str(user_id),
+            index=index
+        )
         send_message(chat_id, f"*Data Deleted Successfully*\n\n*Deleted:*\n`{data[:100]}`")
     else:
-        logger.error(f"Failed to delete data for user_id={user_id}, index={index}")
+        log_with_context(
+            logging.ERROR,
+            "Delete command failed",
+            action="handle_delete_command",
+            outcome="error",
+            user_id=str(user_id),
+            index=index
+        )
         send_message(chat_id, "Failed to delete data. Please try again later.")
 
 
 def handle_scan_command(chat_id, user_id, file_index_str):
     """Handle /scan command - scan user's file with VirusTotal"""
+    log_with_context(
+        logging.INFO,
+        "Handling /scan command",
+        action="handle_scan_command",
+        user_id=str(user_id),
+        chat_id=str(chat_id),
+        file_index=file_index_str
+    )
+
     try:
         # Validate file index
         if not file_index_str:
@@ -1029,6 +1652,14 @@ def handle_scan_command(chat_id, user_id, file_index_str):
         try:
             file_index = int(file_index_str)
         except ValueError:
+            log_with_context(
+                logging.WARNING,
+                "Invalid file index for scan",
+                action="handle_scan_command",
+                outcome="invalid_input",
+                user_id=str(user_id),
+                file_index=file_index_str
+            )
             send_message(chat_id, "Invalid file number. Please provide a valid number.")
             return
 
@@ -1043,6 +1674,15 @@ def handle_scan_command(chat_id, user_id, file_index_str):
         files.sort(key=lambda x: x.get("last_modified") or "", reverse=True)
 
         if file_index < 1 or file_index > len(files):
+            log_with_context(
+                logging.WARNING,
+                "File index out of range for scan",
+                action="handle_scan_command",
+                outcome="index_out_of_range",
+                user_id=str(user_id),
+                file_index=file_index,
+                total_files=len(files)
+            )
             send_message(chat_id, f"Invalid file number. Choose between 1 and {len(files)}.")
             return
 
@@ -1052,15 +1692,31 @@ def handle_scan_command(chat_id, user_id, file_index_str):
         filename = selected_file['file_name']
 
         # Download file from S3
-        send_message(chat_id, f"� Downloading file: `{filename}`")
+        send_message(chat_id, f"Downloading file: `{filename}`")
 
-        logger.info(f"Downloading file from S3 for scanning: {s3_key}")
+        log_with_context(
+            logging.INFO,
+            "Downloading file from S3 for scanning",
+            action="handle_scan_command",
+            user_id=str(user_id),
+            s3_key=s3_key,
+            filename=filename
+        )
         response = s3_client.get_object(Bucket=S3_BUCKET_NAME, Key=s3_key)
         file_bytes = response['Body'].read()
 
         # Check file size (VirusTotal free tier limit: 32MB)
         file_size_mb = len(file_bytes) / (1024 * 1024)
         if file_size_mb > 32:
+            log_with_context(
+                logging.WARNING,
+                "File too large for VirusTotal scan",
+                action="handle_scan_command",
+                outcome="file_too_large",
+                user_id=str(user_id),
+                filename=filename,
+                file_size_mb=file_size_mb
+            )
             send_message(chat_id, f"*File Too Large*\n\n{file_size_mb:.1f}MB exceeds VirusTotal free tier limit (32MB)")
             return
 
@@ -1073,13 +1729,39 @@ def handle_scan_command(chat_id, user_id, file_index_str):
         result_message, keyboard = format_scan_results(scan_result, filename, file_index)
         send_message(chat_id, result_message, reply_markup=keyboard)
 
+        log_with_context(
+            logging.INFO,
+            "Scan command completed",
+            action="handle_scan_command",
+            outcome="success",
+            user_id=str(user_id),
+            filename=filename
+        )
+
     except Exception as e:
-        logger.error(f"Error in scan command: {str(e)}", exc_info=True)
+        log_with_context(
+            logging.ERROR,
+            "Error in scan command",
+            action="handle_scan_command",
+            outcome="error",
+            user_id=str(user_id),
+            error_type=type(e).__name__,
+            error_message=str(e)
+        )
         send_message(chat_id, f"An error occurred while scanning the file:\n\n`{str(e)}`")
 
 
 def handle_scanurl_command(chat_id, user_id, url):
     """Handle /scanurl command - scan a URL with VirusTotal"""
+    log_with_context(
+        logging.INFO,
+        "Handling /scanurl command",
+        action="handle_scanurl_command",
+        user_id=str(user_id),
+        chat_id=str(chat_id),
+        url=url
+    )
+
     try:
         # Validate URL
         if not url or not url.strip():
@@ -1087,9 +1769,17 @@ def handle_scanurl_command(chat_id, user_id, url):
             return
 
         url = url.strip()
-        
+
         # Basic URL validation
         if not (url.startswith('http://') or url.startswith('https://')):
+            log_with_context(
+                logging.WARNING,
+                "Invalid URL provided for scan",
+                action="handle_scanurl_command",
+                outcome="invalid_url",
+                user_id=str(user_id),
+                url=url
+            )
             send_message(chat_id, "Invalid URL. Please provide a complete URL starting with http:// or https://")
             return
 
@@ -1102,22 +1792,47 @@ def handle_scanurl_command(chat_id, user_id, url):
         result_message, keyboard = format_scan_results(scan_result, url)
         send_message(chat_id, result_message, reply_markup=keyboard)
 
+        log_with_context(
+            logging.INFO,
+            "Scanurl command completed",
+            action="handle_scanurl_command",
+            outcome="success",
+            user_id=str(user_id),
+            url=url
+        )
+
     except Exception as e:
-        logger.error(f"Error in scanurl command: {str(e)}", exc_info=True)
+        log_with_context(
+            logging.ERROR,
+            "Error in scanurl command",
+            action="handle_scanurl_command",
+            outcome="error",
+            user_id=str(user_id),
+            url=url,
+            error_type=type(e).__name__,
+            error_message=str(e)
+        )
         send_message(chat_id, f"An error occurred while scanning the URL:\n\n`{str(e)}`")
 
 
 def handle_message(text, chat_id, user_id, username):
     """Route messages to appropriate handlers based on command."""
-    logger.info(f"Handling message from user_id={user_id}, chat_id={chat_id}, username={username}, text={text[:50]}")
-    
     # Extract command and arguments
     parts = text.strip().split(maxsplit=1)
     command = parts[0].lower()
     args = parts[1] if len(parts) > 1 else ""
-    
-    logger.info(f"Parsed command={command}, args_length={len(args)}")
-    
+
+    log_with_context(
+        logging.INFO,
+        "Routing message to command handler",
+        action="handle_message",
+        user_id=str(user_id),
+        chat_id=str(chat_id),
+        username=username,
+        command=command,
+        has_args=len(args) > 0
+    )
+
     # Route to appropriate handler
     if command == "/start":
         handle_start_command(chat_id, username)
@@ -1140,7 +1855,14 @@ def handle_message(text, chat_id, user_id, username):
     elif command == "/menu":
         handle_menu_command(chat_id, user_id)
     else:
-        logger.info(f"Unknown command from user_id={user_id}: {command}")
+        log_with_context(
+            logging.INFO,
+            "Unknown command received",
+            action="handle_message",
+            outcome="unknown_command",
+            user_id=str(user_id),
+            command=command
+        )
         send_message(chat_id, f"Unknown command: `{command}`\n\nUse `/help` to see available commands.")
 
 
@@ -1152,9 +1874,16 @@ def handle_callback_query(callback_query):
     chat_id = message.get("chat", {}).get("id")
     message_id = message.get("message_id")
     user_id = callback_query.get("from", {}).get("id")
-    
-    logger.info(f"Callback query: {callback_data} from user_id={user_id}")
-    
+
+    log_with_context(
+        logging.INFO,
+        "Handling callback query",
+        action="handle_callback_query",
+        user_id=str(user_id),
+        chat_id=str(chat_id),
+        callback_data=callback_data
+    )
+
     try:
         # Handle different callback actions
         if callback_data == "noop":
@@ -1236,118 +1965,198 @@ def handle_callback_query(callback_query):
             handle_menu_command(chat_id, user_id)
         
         else:
-            logger.warning(f"Unknown callback data: {callback_data}")
+            log_with_context(
+                logging.WARNING,
+                "Unknown callback data received",
+                action="handle_callback_query",
+                outcome="unknown_callback",
+                user_id=str(user_id),
+                callback_data=callback_data
+            )
             answer_callback_query(callback_id, "Unknown action")
-    
+
     except Exception as e:
-        logger.error(f"Error handling callback query: {str(e)}", exc_info=True)
+        log_with_context(
+            logging.ERROR,
+            "Error handling callback query",
+            action="handle_callback_query",
+            outcome="error",
+            user_id=str(user_id),
+            callback_data=callback_data,
+            error_type=type(e).__name__,
+            error_message=str(e)
+        )
         answer_callback_query(callback_id, "Error processing request", show_alert=True)
 
 
 def show_delete_confirmation(chat_id, user_id, file_index_str, message_id):
     """Show confirmation dialog before deleting a file."""
+    log_with_context(
+        logging.INFO,
+        "Showing delete confirmation",
+        action="show_delete_confirmation",
+        user_id=str(user_id),
+        chat_id=str(chat_id),
+        file_index=file_index_str
+    )
+
     try:
         file_index = int(file_index_str)
         files = list_user_files_from_s3(user_id)
-        
+
         if not files:
             send_message(chat_id, "No files found.")
             return
-        
+
         files.sort(key=lambda x: x.get("last_modified") or "", reverse=True)
-        
+
         if file_index < 1 or file_index > len(files):
             send_message(chat_id, f"Invalid file number. Choose between 1 and {len(files)}.")
             return
-        
+
         selected_file = files[file_index - 1]
         filename = selected_file['file_name']
         file_size_kb = selected_file.get("size", 0) / 1024
-        
+
         message = f"*Confirm Deletion*\n\n"
         message += f"Are you sure you want to delete:\n\n"
         message += f"`{filename}`\n"
         message += f"Size: {file_size_kb:.1f} KB\n\n"
         message += f"This action cannot be undone."
-        
+
         buttons = [
             [
                 {"text": "Yes, Delete", "callback_data": f"delete_yes_{file_index}"},
                 {"text": "Cancel", "callback_data": f"delete_no_{file_index}"}
             ]
         ]
-        
+
         keyboard = create_inline_keyboard(buttons)
         edit_message(chat_id, message_id, message, reply_markup=keyboard)
-    
+
     except Exception as e:
-        logger.error(f"Error showing delete confirmation: {str(e)}", exc_info=True)
+        log_with_context(
+            logging.ERROR,
+            "Error showing delete confirmation",
+            action="show_delete_confirmation",
+            outcome="error",
+            user_id=str(user_id),
+            file_index=file_index_str,
+            error_type=type(e).__name__,
+            error_message=str(e)
+        )
         send_message(chat_id, f"Error showing confirmation: {str(e)}")
 
 
 def handle_delete_file(chat_id, user_id, file_index_str):
     """Delete a file from S3."""
+    log_with_context(
+        logging.INFO,
+        "Handling file deletion",
+        action="handle_delete_file",
+        user_id=str(user_id),
+        chat_id=str(chat_id),
+        file_index=file_index_str
+    )
+
     try:
         file_index = int(file_index_str)
         files = list_user_files_from_s3(user_id)
-        
+
         if not files:
             send_message(chat_id, "No files found.")
             return
-        
+
         files.sort(key=lambda x: x.get("last_modified") or "", reverse=True)
-        
+
         if file_index < 1 or file_index > len(files):
             send_message(chat_id, f"Invalid file number.")
             return
-        
+
         selected_file = files[file_index - 1]
         s3_key = selected_file['s3_key']
         filename = selected_file['file_name']
-        
+
         # Delete from S3
         s3_client.delete_object(Bucket=S3_BUCKET_NAME, Key=s3_key)
-        logger.info(f"Deleted file: {s3_key}")
-        
+
+        log_with_context(
+            logging.INFO,
+            "File deleted from S3",
+            action="handle_delete_file",
+            outcome="success",
+            user_id=str(user_id),
+            s3_bucket=S3_BUCKET_NAME,
+            s3_key=s3_key,
+            filename=filename
+        )
+
         send_message(chat_id, f"*File Deleted*\n\n`{filename}` has been deleted successfully.")
-        
+
         # Show updated file list
         handle_files_command(chat_id, user_id, page=1)
-    
+
     except Exception as e:
-        logger.error(f"Error deleting file: {str(e)}", exc_info=True)
+        log_with_context(
+            logging.ERROR,
+            "Error deleting file",
+            action="handle_delete_file",
+            outcome="error",
+            user_id=str(user_id),
+            file_index=file_index_str,
+            error_type=type(e).__name__,
+            error_message=str(e)
+        )
         send_message(chat_id, f"Error deleting file: {str(e)}")
 
 
 def lambda_handler(event, context):
-    """Main Lambda handler for Telegram webhook."""
-    logger.info("=" * 80)
-    logger.info("Lambda function invoked via webhook")
-    logger.info(f"Event: {json.dumps(event)}")
-    logger.info(f"Context: {context}")
-    logger.info("=" * 80)
-    
+    """Main Lambda handler for Telegram webhook with structured logging."""
+    start_time = time.time()
+
+    # Initialize request context
+    RequestContext.clear()
+    RequestContext.set('aws_request_id', context.aws_request_id)
+    RequestContext.set('function_name', context.function_name)
+    RequestContext.set('function_version', context.function_version)
+
+    log_with_context(
+        logging.INFO,
+        "Lambda function invoked",
+        action="lambda_invocation"
+    )
+
     try:
         # Validate environment variables
         if not TELEGRAM_TOKEN:
-            logger.error("BOT_TOKEN environment variable not set")
+            log_with_context(
+                logging.ERROR,
+                "BOT_TOKEN environment variable not set",
+                action="validation",
+                outcome="error"
+            )
             return {"statusCode": 500, "body": json.dumps({"error": "BOT_TOKEN not configured"})}
-        
-        logger.info(f"Using DynamoDB table: {TABLE_NAME}")
-        logger.info(f"Using S3 bucket: {S3_BUCKET_NAME}")
-        
+
+        log_with_context(
+            logging.INFO,
+            "AWS resources configured",
+            dynamodb_table=TABLE_NAME,
+            s3_bucket=S3_BUCKET_NAME
+        )
+
         # Parse webhook payload from API Gateway
         body = event.get('body', '{}')
         if isinstance(body, str):
             webhook_data = json.loads(body)
         else:
             webhook_data = body
-        
-        logger.info(f"Webhook data: {json.dumps(webhook_data)}")
-        
-        # Extract update_id for deduplication
+
+
+        # Extract update_id for deduplication and add to context
         update_id = webhook_data.get("update_id")
         if update_id:
+            RequestContext.set('update_id', update_id)
+
             # Check if we've already processed this update
             try:
                 response = table.get_item(
@@ -1357,7 +2166,12 @@ def lambda_handler(event, context):
                     }
                 )
                 if "Item" in response:
-                    logger.warning(f"Duplicate update_id {update_id} detected, skipping processing")
+                    log_with_context(
+                        logging.WARNING,
+                        "Duplicate update detected, skipping",
+                        action="deduplication_check",
+                        outcome="duplicate"
+                    )
                     return {
                         "statusCode": 200,
                         "body": json.dumps({"message": "Duplicate update, already processed"})
@@ -1372,41 +2186,80 @@ def lambda_handler(event, context):
                         "created_at": datetime.now(timezone.utc).isoformat()
                     }
                 )
-                logger.info(f"Registered update_id {update_id} for deduplication")
+                log_with_context(
+                    logging.INFO,
+                    "Update ID registered for deduplication",
+                    action="deduplication_register"
+                )
             except Exception as e:
-                logger.warning(f"Error checking duplicate update_id: {str(e)}")
+                log_with_context(
+                    logging.WARNING,
+                    "Error in deduplication check",
+                    action="deduplication_check",
+                    error_type=type(e).__name__,
+                    error_message=str(e)
+                )
                 # Continue processing even if deduplication check fails
-        
+
         # Check for callback query (button press)
         callback_query = webhook_data.get("callback_query")
         if callback_query:
-            logger.info("Processing callback query")
+            # Extract user info from callback query
+            user_info = callback_query.get("from", {})
+            RequestContext.set('user_id', str(user_info.get("id", "")))
+            RequestContext.set('username', user_info.get("username", ""))
+
+            log_with_context(
+                logging.INFO,
+                "Processing callback query",
+                action="callback_query_routing"
+            )
             handle_callback_query(callback_query)
             return {
                 "statusCode": 200,
                 "body": json.dumps({"message": "Callback query processed"})
             }
-        
+
         # Extract message from webhook payload
         message = webhook_data.get("message")
         if not message:
-            logger.warning("Webhook does not contain a message")
+            log_with_context(
+                logging.WARNING,
+                "Webhook missing message payload",
+                action="message_extraction",
+                outcome="missing_message"
+            )
             return {
                 "statusCode": 200,
                 "body": json.dumps({"message": "Not a message update"})
             }
-        
-        # Extract message details
+
+        # Extract message details and add to context
         chat_id = message.get("chat", {}).get("id")
         user_id = message.get("from", {}).get("id")
         username = message.get("from", {}).get("username", "")
         text = message.get("text", "")
-        
-        logger.info(f"Message details - chat_id={chat_id}, user_id={user_id}, username={username}")
-        logger.info(f"Message text: {text}")
+
+        RequestContext.set('user_id', str(user_id) if user_id else "")
+        RequestContext.set('chat_id', str(chat_id) if chat_id else "")
+        RequestContext.set('username', username)
+        RequestContext.set('message_id', str(message.get("message_id", "")))
+
+        log_with_context(
+            logging.INFO,
+            "Message extracted from webhook",
+            action="message_extraction",
+            has_text=bool(text),
+            text_preview=text[:50] if text else None
+        )
 
         if not chat_id:
-            logger.warning("Message missing chat_id")
+            log_with_context(
+                logging.WARNING,
+                "Message missing chat_id",
+                action="validation",
+                outcome="invalid_message"
+            )
             return {
                 "statusCode": 200,
                 "body": json.dumps({"message": "Invalid message format"})
@@ -1417,8 +2270,27 @@ def lambda_handler(event, context):
 
         if file_type and file_info:
             # Handle file upload
-            logger.info(f"Detected file upload: {file_type}")
+            RequestContext.set('file_type', file_type)
+            RequestContext.set('file_size_bytes', file_info.get('file_size', 0))
+
+            log_with_context(
+                logging.INFO,
+                "File upload detected",
+                action="file_detection",
+                file_name=file_info.get('file_name', 'unknown')
+            )
+
             handle_file_upload(chat_id, user_id, username, file_type, file_info)
+
+            duration_ms = (time.time() - start_time) * 1000
+            log_with_context(
+                logging.INFO,
+                "File upload processed",
+                action="lambda_completion",
+                outcome="success",
+                duration_ms=duration_ms
+            )
+
             return {
                 "statusCode": 200,
                 "body": json.dumps({
@@ -1429,9 +2301,25 @@ def lambda_handler(event, context):
 
         # Handle text messages/commands
         if text:
+            RequestContext.set('command', text.split()[0] if text else "")
+
+            log_with_context(
+                logging.INFO,
+                "Text message received",
+                action="message_routing"
+            )
+
             handle_message(text, chat_id, user_id, username)
-            logger.info("Message processed successfully")
-            logger.info("=" * 80)
+
+            duration_ms = (time.time() - start_time) * 1000
+            log_with_context(
+                logging.INFO,
+                "Text message processed",
+                action="lambda_completion",
+                outcome="success",
+                duration_ms=duration_ms
+            )
+
             return {
                 "statusCode": 200,
                 "body": json.dumps({
@@ -1442,16 +2330,31 @@ def lambda_handler(event, context):
             }
 
         # Message has neither text nor file
+        log_with_context(
+            logging.WARNING,
+            "Unsupported message type",
+            action="message_validation",
+            outcome="unsupported"
+        )
+
         send_message(chat_id, "I can only process text commands or file uploads (photos, videos, documents).")
         return {
             "statusCode": 200,
             "body": json.dumps({"message": "Unsupported message type"})
         }
-        
+
     except Exception as e:
-        logger.error(f"Unexpected error in lambda_handler: {str(e)}", exc_info=True)
-        
-        
+        duration_ms = (time.time() - start_time) * 1000
+        log_with_context(
+            logging.ERROR,
+            "Lambda execution failed",
+            action="lambda_completion",
+            outcome="error",
+            error_type=type(e).__name__,
+            error_message=str(e),
+            duration_ms=duration_ms
+        )
+
         return {
             "statusCode": 500,
             "body": json.dumps({
@@ -1459,3 +2362,5 @@ def lambda_handler(event, context):
                 "details": str(e)
             })
         }
+    finally:
+        RequestContext.clear()

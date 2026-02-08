@@ -76,3 +76,38 @@ module "api_gateway" {
   lambda_function_name = module.lambda.function_name
   tags                 = local.common_tags
 }
+
+# =======================================
+# Webhook Setter Module (Automated)
+# =======================================
+module "webhook_setter" {
+  source = "./modules/webhook_setter"
+
+  function_name          = "telegram-webhook-setter"
+  role_arn               = data.aws_iam_role.lab_role.arn
+  source_dir             = "./webhook_setter"
+  webhook_url            = module.api_gateway.webhook_url
+  bot_token_secret_name  = module.secrets.telegram_bot_token_name
+
+  tags = local.common_tags
+
+  # Ensure API Gateway is ready before setting webhook
+  depends_on = [module.api_gateway]
+}
+
+# =======================================
+# Monitoring Module
+# =======================================
+module "monitoring" {
+  source = "./modules/monitoring"
+
+  function_name      = module.lambda.function_name
+  environment        = var.environment
+  log_retention_days = 14
+  metric_namespace   = "TelegramBot/Lambda"
+
+  # Optional: Add SNS topic ARN for email alerts
+  # alarm_sns_topic_arn = aws_sns_topic.alerts.arn
+
+  tags = local.common_tags
+}

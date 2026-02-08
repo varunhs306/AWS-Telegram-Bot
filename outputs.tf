@@ -34,3 +34,13 @@ output "virustotal_api_key_secret_arn" {
   value       = module.secrets.virustotal_api_key_arn
   sensitive   = true
 }
+
+output "webhook_configured" {
+  description = "Whether the Telegram webhook was successfully configured"
+  value       = module.webhook_setter.webhook_set_successfully
+}
+
+output "webhook_setter_result" {
+  description = "Result from the webhook setter Lambda invocation"
+  value       = module.webhook_setter.invocation_result
+}

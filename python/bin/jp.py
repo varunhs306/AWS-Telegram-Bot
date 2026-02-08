@@ -1,4 +1,4 @@
-#!C:\Users\Lenovo\AppData\Local\Programs\Python\Python313\python.exe
+#!C:\Users\Lenovo\Documents\GitHub\my-terraform-localstack-task-6\.venv\Scripts\python.exe
 
 import sys
 import json
