@@ -25,3 +25,9 @@ variable "virustotal_api_key" {
   type        = string
   sensitive   = true
 }
+
+variable "gemini_api_key" {
+  description = "Google Gemini API Key for AI chatbot"
+  type        = string
+  sensitive   = true
+}

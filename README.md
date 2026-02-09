@@ -6,7 +6,7 @@ A serverless Telegram bot on AWS that stores files in S3, manages user data in D
 
 ## Features
 
-- **File Storage** - Upload photos, videos, and documents to S3 with presigned download links
+- **File Storage** - Upload photos, videos, and documents to S3 with download links
 - **Data Management** - Save, list, and delete text entries in DynamoDB
 - **Security Scanning** - Scan files and URLs with VirusTotal API
 - **Interactive UI** - Inline keyboards with buttons for easy file management
@@ -18,13 +18,7 @@ A serverless Telegram bot on AWS that stores files in S3, manages user data in D
 
 ## Architecture
 
-```
-Telegram → API Gateway → Lambda → S3 / DynamoDB / Secrets Manager
-                                 ↓
-                          CloudWatch Logs + Alarms
-                                 ↓
-                           VirusTotal API
-```
+![Architecture Diagram](architecture.png)
 
 **AWS Services:**
 - **Lambda** (Python 3.13) - Bot logic with structured JSON logging

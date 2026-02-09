@@ -19,6 +19,9 @@ TELEGRAM_API = f"https://api.telegram.org/bot{BOT_TOKEN}"
 commands = [
     {"command": "start", "description": "Start bot and show welcome screen"},
     {"command": "help", "description": "Show all available commands"},
+    {"command": "mode", "description": "Set AI persona (usage: /mode wick)"},
+    {"command": "clear", "description": "Clear conversation history"},
+    {"command": "whoami", "description": "Show current AI mode and stats"},
     {"command": "menu", "description": "Show main menu with quick actions"},
     {"command": "files", "description": "View all uploaded files"},
     {"command": "getfile", "description": "Get download link (usage: /getfile 1)"},

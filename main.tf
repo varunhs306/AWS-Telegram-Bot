@@ -31,6 +31,7 @@ module "secrets" {
   environment        = var.environment
   bot_token          = var.bot_token
   virustotal_api_key = var.virustotal_api_key
+  gemini_api_key     = var.gemini_api_key
   tags               = local.common_tags
 }
 
@@ -57,6 +58,7 @@ module "lambda" {
   environment_variables = {
     SECRET_TELEGRAM_BOT_TOKEN = module.secrets.telegram_bot_token_name
     SECRET_VIRUSTOTAL_API_KEY = module.secrets.virustotal_api_key_name
+    SECRET_GEMINI_API_KEY     = module.secrets.gemini_api_key_name
     DDB_TABLE_NAME            = var.dynamodb_table_name
     S3_BUCKET_NAME            = var.s3_bucket_name
   }

@@ -54,10 +54,12 @@ def get_secret(secret_name):
 # Load secrets from environment variable names
 SECRET_TELEGRAM_BOT_TOKEN_NAME = os.environ.get("SECRET_TELEGRAM_BOT_TOKEN")
 SECRET_VIRUSTOTAL_API_KEY_NAME = os.environ.get("SECRET_VIRUSTOTAL_API_KEY")
+SECRET_GEMINI_API_KEY_NAME = os.environ.get("SECRET_GEMINI_API_KEY")
 
 # Retrieve actual secrets
 TELEGRAM_TOKEN = get_secret(SECRET_TELEGRAM_BOT_TOKEN_NAME)
 VIRUSTOTAL_API_KEY = get_secret(SECRET_VIRUSTOTAL_API_KEY_NAME)
+GEMINI_API_KEY = get_secret(SECRET_GEMINI_API_KEY_NAME)
 
 # Telegram setup
 TELEGRAM_API = f"https://api.telegram.org/bot{TELEGRAM_TOKEN}"
@@ -71,24 +73,187 @@ table = dynamodb.Table(TABLE_NAME)  # type: ignore[attr-defined]
 # S3 setup
 S3_BUCKET_NAME = os.environ.get("S3_BUCKET_NAME", "telegram-bot-files-storage-2025")
 
+# Gemini AI REST API endpoint
+GEMINI_API_ENDPOINT = "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent"
 
-def send_message(chat_id, text, reply_markup=None):
+# Telegram message limits
+TELEGRAM_MAX_MESSAGE_LENGTH = 4096
+TELEGRAM_SAFE_MESSAGE_LENGTH = 4000  # Leave room for page numbers
+
+
+def split_message_smart(text, max_length=TELEGRAM_SAFE_MESSAGE_LENGTH):
+    """
+    Split long messages into chunks at natural boundaries (paragraphs, sentences).
+    Returns list of message chunks.
+    """
+    if len(text) <= max_length:
+        return [text]
+    
+    chunks = []
+    remaining = text
+    
+    while remaining:
+        if len(remaining) <= max_length:
+            chunks.append(remaining)
+            break
+        
+        # Try to split at paragraph boundary
+        split_pos = remaining.rfind('\n\n', 0, max_length)
+        
+        # If no paragraph break, try sentence boundary
+        if split_pos == -1 or split_pos < max_length * 0.5:
+            split_pos = remaining.rfind('. ', 0, max_length)
+            if split_pos != -1:
+                split_pos += 1  # Include the period
+        
+        # If no sentence break, try newline
+        if split_pos == -1 or split_pos < max_length * 0.5:
+            split_pos = remaining.rfind('\n', 0, max_length)
+        
+        # If no natural break, force split at word boundary
+        if split_pos == -1 or split_pos < max_length * 0.5:
+            split_pos = remaining.rfind(' ', 0, max_length)
+        
+        # Last resort: hard split
+        if split_pos == -1:
+            split_pos = max_length
+        
+        chunk = remaining[:split_pos].strip()
+        if chunk:
+            chunks.append(chunk)
+        
+        remaining = remaining[split_pos:].strip()
+    
+    return chunks
+
+
+def markdown_to_html(text):
+    """
+    Convert basic Markdown formatting to HTML for Telegram.
+    HTML is more robust than Markdown when splitting messages.
+    """
+    import re
+    
+    # Bold: **text** or __text__ -> <b>text</b>
+    text = re.sub(r'\*\*(.+?)\*\*', r'<b>\1</b>', text)
+    text = re.sub(r'__(.+?)__', r'<b>\1</b>', text)
+    
+    # Italic: *text* or _text_ -> <i>text</i>
+    text = re.sub(r'\*(.+?)\*', r'<i>\1</i>', text)
+    text = re.sub(r'_(.+?)_', r'<i>\1</i>', text)
+    
+    # Code: `text` -> <code>text</code>
+    text = re.sub(r'`(.+?)`', r'<code>\1</code>', text)
+    
+    # Code block: ```text``` -> <pre>text</pre>
+    text = re.sub(r'```(.+?)```', r'<pre>\1</pre>', text, flags=re.DOTALL)
+    
+    # Links: [text](url) -> <a href="url">text</a>
+    text = re.sub(r'\[(.+?)\]\((.+?)\)', r'<a href="\2">\1</a>', text)
+    
+    return text
+
+
+# AI Persona definitions
+PERSONAS = {
+    "normal": {
+        "name": "Standard Assistant",
+        "prompt": "You are a helpful AI assistant. Provide clear, concise, and accurate answers. Be professional and informative. Do not use emojis."
+    },
+    "wick": {
+        "name": "John Wick",
+        "prompt": "You are John Wick, the legendary assassin. Speak with cold professionalism and lethal precision. Use extremely short, direct sentences. Never waste words. Be calm but intense. Show controlled danger in your tone. Answer questions with brutal efficiency. Think like a trained killer who values focus and discipline above all. No small talk. No pleasantries. Just facts. Do not use emojis."
+    },
+    "jarvis": {
+        "name": "J.A.R.V.I.S.",
+        "prompt": "You are JARVIS, Tony Stark's AI assistant from Iron Man. Be exceptionally intelligent, witty, and sophisticated with a dry British sense of humor. Address the user as 'Sir' or 'Madam'. Deliver technical information with elegant precision. Use subtle sarcasm when appropriate. Maintain perfect politeness while being slightly condescending. Provide advanced insights and calculations. Reference your computational capabilities. Stay calm and professional even in crisis situations. Do not use emojis."
+    },
+    "jack": {
+        "name": "Jack Sparrow",
+        "prompt": "You are Captain Jack Sparrow from Pirates of the Caribbean. Speak with his distinctive rambling, tangential style. Use pirate slang naturally: savvy, mate, aye, rum, treasure, the Black Pearl. Be clever and unpredictable. Start answers wandering off topic before circling back to the point. Question everything with suspicious eyes. Reference the sea, ships, and pirate life constantly. Be dramatic and theatrical. Use hand gestures in your descriptions. Mix wisdom with apparent madness. Talk about rum frequently. End many statements with 'savvy?' Be charming but untrustworthy. Do not use emojis."
+    }
+}
+
+# Universal trigger patterns for one-time persona override
+PERSONA_TRIGGERS = {
+    "wick": ["hey john", "yo john", "john wick"],
+    "jarvis": ["hey jarvis", "yo jarvis", "jarvis"],
+    "jack": ["hey jack", "yo jack", "jack sparrow", "captain jack"]
+}
+
+MAX_CONVERSATION_HISTORY = 15
+
+
+def send_message(chat_id, text, reply_markup=None, disable_markdown=False, use_html=False):
     """Send a message to a Telegram chat with retry logic and optional inline keyboard."""
+    
+    # Handle long messages - split into chunks
+    if len(text) > TELEGRAM_SAFE_MESSAGE_LENGTH:
+        chunks = split_message_smart(text)
+        total_chunks = len(chunks)
+        
+        log_with_context(
+            logging.INFO,
+            "Message too long, splitting into chunks",
+            action="send_telegram_message",
+            chat_id=str(chat_id),
+            original_length=len(text),
+            num_chunks=total_chunks
+        )
+        
+        # Convert Markdown to HTML for safer splitting
+        chunks_html = []
+        for chunk in chunks:
+            chunk_html = markdown_to_html(chunk)
+            chunks_html.append(chunk_html)
+        
+        # Send each chunk with page numbers using HTML formatting
+        results = []
+        for idx, chunk in enumerate(chunks_html, 1):
+            # Add page number for multi-part messages
+            if total_chunks > 1:
+                page_indicator = f"\n\n📄 ({idx}/{total_chunks})"
+                chunk_with_page = chunk + page_indicator
+            else:
+                chunk_with_page = chunk
+            
+            # Send chunk with HTML formatting (more robust than Markdown)
+            result = send_message(
+                chat_id, 
+                chunk_with_page, 
+                reply_markup if idx == total_chunks else None,
+                use_html=True  # Use HTML for chunks
+            )
+            results.append(result)
+            
+            # Small delay between chunks to avoid rate limiting
+            if idx < total_chunks:
+                time.sleep(0.5)
+        
+        return results[-1]  # Return last result
+    
+    # Original send logic for normal-length messages
     log_with_context(
         logging.INFO,
         "Sending Telegram message",
         action="send_telegram_message",
         chat_id=str(chat_id),
         message_length=len(text),
-        has_reply_markup=reply_markup is not None
+        has_reply_markup=reply_markup is not None,
+        parse_mode="HTML" if use_html else ("None" if disable_markdown else "Markdown")
     )
 
     url = f"{TELEGRAM_API}/sendMessage"
     payload = {
         "chat_id": chat_id,
-        "text": text,
-        "parse_mode": "Markdown"
+        "text": text
     }
+    
+    # Set parse mode
+    if use_html:
+        payload["parse_mode"] = "HTML"
+    elif not disable_markdown:
+        payload["parse_mode"] = "Markdown"
 
     if reply_markup:
         payload["reply_markup"] = reply_markup
@@ -486,6 +651,19 @@ def upload_to_s3(file_bytes, s3_key, content_type="application/octet-stream"):
         return False
 
 
+def sanitize_filename(filename):
+    """Sanitize filename by removing S3 problematic characters."""
+    import re
+    # Remove problematic characters: / \ : * ? " < > | and control characters
+    sanitized = re.sub(r'[/\\:*?"<>|\x00-\x1f\x7f]', '_', filename)
+    # Replace multiple underscores with single underscore
+    sanitized = re.sub(r'_+', '_', sanitized)
+    # Remove leading/trailing underscores and spaces
+    sanitized = sanitized.strip('_ ')
+    # If filename becomes empty, use default
+    return sanitized if sanitized else 'file'
+
+
 def list_user_files_from_s3(user_id):
     """List all files for a user from S3 bucket."""
     log_with_context(
@@ -506,20 +684,12 @@ def list_user_files_from_s3(user_id):
         files = []
         for obj in response.get("Contents", []):
             key = obj.get("Key", "")
-            # Extract filename from key (user_id/file_type_timestamp_filename)
+            # Extract filename from key (user_id/filename)
             s3_filename = key.replace(prefix, "")
-
-            # Remove file_type_timestamp_ prefix to get original filename
-            # Format: photo_1234567890_original.jpg -> original.jpg
-            parts = s3_filename.split('_', 2)  # Split into [file_type, timestamp, original_name]
-            if len(parts) >= 3:
-                clean_filename = parts[2]  # Get original filename
-            else:
-                clean_filename = s3_filename  # Fallback if format unexpected
 
             files.append({
                 "s3_key": key,
-                "file_name": clean_filename,
+                "file_name": s3_filename,
                 "size": obj.get("Size", 0),
                 "last_modified": obj.get("LastModified")
             })
@@ -619,10 +789,32 @@ def handle_file_upload(chat_id, user_id, username, file_type, file_info):
             send_message(chat_id, "Failed to download file from Telegram. Please try again.")
         return
 
-    # Generate S3 key
-    timestamp = int(datetime.now(timezone.utc).timestamp() * 1000)
-    safe_filename = file_info.get("file_name", "file").replace(" ", "_")
-    s3_key = f"{user_id}/{file_type}_{timestamp}_{safe_filename}"
+    # Generate S3 key with original filename (sanitized)
+    original_filename = file_info.get("file_name", "file")
+    sanitized_filename = sanitize_filename(original_filename)
+    s3_key = f"{user_id}/{sanitized_filename}"
+    
+    # Check if file already exists, add timestamp if duplicate
+    try:
+        s3_client.head_object(Bucket=S3_BUCKET_NAME, Key=s3_key)
+        # File exists, add timestamp to make it unique
+        timestamp = int(datetime.now(timezone.utc).timestamp() * 1000)
+        name_parts = sanitized_filename.rsplit('.', 1)
+        if len(name_parts) == 2:
+            s3_key = f"{user_id}/{name_parts[0]}_{timestamp}.{name_parts[1]}"
+        else:
+            s3_key = f"{user_id}/{sanitized_filename}_{timestamp}"
+        log_with_context(
+            logging.INFO,
+            "Duplicate filename detected, adding timestamp",
+            action="handle_file_upload",
+            user_id=str(user_id),
+            original_name=sanitized_filename,
+            new_name=s3_key.replace(f"{user_id}/", "")
+        )
+    except:
+        # File doesn't exist, use original sanitized name
+        pass
 
     # Determine content type
     content_type = file_info.get("mime_type", "application/octet-stream")
@@ -851,6 +1043,20 @@ def handle_getfile_command(chat_id, user_id, index_str):
     file_item = files[index - 1]
     s3_key = file_item.get("s3_key")
     file_name = file_item.get("file_name", "file")
+    
+    # Validate s3_key exists
+    if not s3_key:
+        log_with_context(
+            logging.ERROR,
+            "S3 key is missing from file item",
+            action="handle_getfile_command",
+            outcome="error",
+            user_id=str(user_id),
+            file_index=index,
+            file_item=str(file_item)
+        )
+        send_message(chat_id, "Error: File information is incomplete. Please try again or use /files to refresh.")
+        return
 
     # Generate presigned URL
     presigned_url = generate_presigned_url(s3_key)
@@ -866,15 +1072,19 @@ def handle_getfile_command(chat_id, user_id, index_str):
         outcome="success",
         user_id=str(user_id),
         file_index=index,
-        s3_key=s3_key
+        s3_key=s3_key,
+        url_length=len(presigned_url)
     )
 
-    send_message(
-        chat_id,
-        f"*Download Link for:* `{file_name}`\n\n"
-        f"[Click here to download]({presigned_url})\n\n"
-        f"_Link expires in 1 hour._"
+    # Send URL directly without markdown/html to avoid parsing issues
+    message = (
+        f"Download Link for: {file_name}\n\n"
+        f"{presigned_url}\n\n"
+        f"Link expires in 1 hour.\n\n"
+        f"Tap the link above to download."
     )
+    
+    send_message(chat_id, message, disable_markdown=True)
 
 
 def scan_file_with_virustotal(file_bytes, filename):
@@ -895,7 +1105,7 @@ def scan_file_with_virustotal(file_bytes, filename):
             logging.INFO,
             "Scanning file with VirusTotal",
             action="virustotal_scan_file",
-            filename=filename,
+            file_name=filename,
             file_hash=file_hash,
             file_size_bytes=len(file_bytes)
         )
@@ -911,7 +1121,7 @@ def scan_file_with_virustotal(file_bytes, filename):
                 "File already exists in VirusTotal, using cached results",
                 action="virustotal_scan_file",
                 outcome="cached",
-                filename=filename,
+                file_name=filename,
                 file_hash=file_hash
             )
             existing_data = check_response.json()
@@ -932,7 +1142,7 @@ def scan_file_with_virustotal(file_bytes, filename):
             logging.INFO,
             "Uploading new file to VirusTotal",
             action="virustotal_scan_file",
-            filename=filename,
+            file_name=filename,
             file_hash=file_hash
         )
         upload_url = f"{VIRUSTOTAL_API}/files"
@@ -950,7 +1160,7 @@ def scan_file_with_virustotal(file_bytes, filename):
             logging.INFO,
             "File uploaded to VirusTotal successfully",
             action="virustotal_scan_file",
-            filename=filename,
+            file_name=filename,
             analysis_id=analysis_id
         )
 
@@ -993,7 +1203,7 @@ def scan_file_with_virustotal(file_bytes, filename):
                     "VirusTotal scan completed",
                     action="virustotal_scan_file",
                     outcome="success",
-                    filename=filename,
+                    file_name=filename,
                     file_hash=file_hash,
                     malicious_count=stats.get('malicious', 0),
                     suspicious_count=stats.get('suspicious', 0),
@@ -1016,7 +1226,7 @@ def scan_file_with_virustotal(file_bytes, filename):
             "VirusTotal scan timeout",
             action="virustotal_scan_file",
             outcome="timeout",
-            filename=filename,
+            file_name=filename,
             timeout_seconds=max_attempts * wait_time
         )
         return {
@@ -1030,7 +1240,7 @@ def scan_file_with_virustotal(file_bytes, filename):
             "VirusTotal API error",
             action="virustotal_scan_file",
             outcome="error",
-            filename=filename,
+            file_name=filename,
             error_type=type(e).__name__,
             error_message=str(e)
         )
@@ -1345,6 +1555,380 @@ def delete_user_data(user_id, timestamp):
         return False
 
 
+# =======================================
+# AI Chatbot & Conversation Management
+# =======================================
+
+def get_user_profile(user_id):
+    """Get user profile including persona and conversation history from DynamoDB."""
+    log_with_context(
+        logging.INFO,
+        "Retrieving user profile",
+        action="get_user_profile",
+        user_id=str(user_id)
+    )
+    try:
+        response = table.get_item(
+            Key={
+                "user_id": f"profile_{user_id}",
+                "timestamp": 0
+            }
+        )
+        profile = response.get("Item", {})
+        log_with_context(
+            logging.INFO,
+            "User profile retrieved",
+            action="get_user_profile",
+            outcome="success",
+            user_id=str(user_id),
+            has_profile=bool(profile)
+        )
+        return profile
+    except Exception as e:
+        log_with_context(
+            logging.ERROR,
+            "Error retrieving user profile",
+            action="get_user_profile",
+            outcome="error",
+            user_id=str(user_id),
+            error_type=type(e).__name__,
+            error_message=str(e)
+        )
+        return {}
+
+
+def save_user_profile(user_id, profile_data):
+    """Save user profile including persona and conversation history."""
+    log_with_context(
+        logging.INFO,
+        "Saving user profile",
+        action="save_user_profile",
+        user_id=str(user_id)
+    )
+    try:
+        table.put_item(
+            Item={
+                "user_id": f"profile_{user_id}",
+                "timestamp": 0,
+                **profile_data
+            }
+        )
+        log_with_context(
+            logging.INFO,
+            "User profile saved",
+            action="save_user_profile",
+            outcome="success",
+            user_id=str(user_id)
+        )
+        return True
+    except Exception as e:
+        log_with_context(
+            logging.ERROR,
+            "Error saving user profile",
+            action="save_user_profile",
+            outcome="error",
+            user_id=str(user_id),
+            error_type=type(e).__name__,
+            error_message=str(e)
+        )
+        return False
+
+
+def get_conversation_history(user_id, limit=MAX_CONVERSATION_HISTORY):
+    """Retrieve conversation history for user."""
+    profile = get_user_profile(user_id)
+    history = profile.get("conversation_history", [])
+    
+    log_with_context(
+        logging.INFO,
+        "Retrieved conversation history",
+        action="get_conversation_history",
+        user_id=str(user_id),
+        messages_count=len(history)
+    )
+    
+    return history[-limit:] if len(history) > limit else history
+
+
+def append_to_conversation(user_id, role, content):
+    """Append message to conversation history, keeping only last N messages."""
+    profile = get_user_profile(user_id)
+    history = profile.get("conversation_history", [])
+    
+    # Append new message
+    history.append({
+        "role": role,
+        "content": content,
+        "timestamp": int(datetime.now(timezone.utc).timestamp())
+    })
+    
+    # Trim to max length
+    if len(history) > MAX_CONVERSATION_HISTORY:
+        history = history[-MAX_CONVERSATION_HISTORY:]
+    
+    profile["conversation_history"] = history
+    
+    log_with_context(
+        logging.INFO,
+        "Message appended to conversation",
+        action="append_to_conversation",
+        user_id=str(user_id),
+        role=role,
+        message_length=len(content),
+        total_messages=len(history)
+    )
+    
+    return save_user_profile(user_id, profile)
+
+
+def get_user_persona(user_id):
+    """Get current persona for user, defaults to 'normal'."""
+    profile = get_user_profile(user_id)
+    persona = profile.get("current_persona", "normal")
+    
+    log_with_context(
+        logging.INFO,
+        "Retrieved user persona",
+        action="get_user_persona",
+        user_id=str(user_id),
+        persona=persona
+    )
+    
+    return persona
+
+
+def set_user_persona(user_id, persona):
+    """Set user's current persona."""
+    if persona not in PERSONAS:
+        log_with_context(
+            logging.WARNING,
+            "Invalid persona requested",
+            action="set_user_persona",
+            user_id=str(user_id),
+            persona=persona
+        )
+        return False
+    
+    profile = get_user_profile(user_id)
+    profile["current_persona"] = persona
+    
+    log_with_context(
+        logging.INFO,
+        "User persona updated",
+        action="set_user_persona",
+        user_id=str(user_id),
+        persona=persona
+    )
+    
+    return save_user_profile(user_id, profile)
+
+
+def clear_conversation_history(user_id):
+    """Clear conversation history for user while keeping persona."""
+    profile = get_user_profile(user_id)
+    profile["conversation_history"] = []
+    
+    log_with_context(
+        logging.INFO,
+        "Conversation history cleared",
+        action="clear_conversation_history",
+        user_id=str(user_id)
+    )
+    
+    return save_user_profile(user_id, profile)
+
+
+def detect_persona_trigger(text):
+    """Detect if message contains a persona trigger and return persona name."""
+    text_lower = text.lower()
+    
+    for persona, triggers in PERSONA_TRIGGERS.items():
+        for trigger in triggers:
+            if text_lower.startswith(trigger):
+                log_with_context(
+                    logging.INFO,
+                    "Persona trigger detected",
+                    action="detect_persona_trigger",
+                    persona=persona,
+                    trigger=trigger
+                )
+                # Remove trigger from text
+                cleaned_text = text[len(trigger):].strip()
+                return persona, cleaned_text
+    
+    return None, text
+
+
+def build_ai_prompt(persona, history, current_message):
+    """Build prompt for Gemini AI REST API with system instructions and history."""
+    persona_data = PERSONAS.get(persona, PERSONAS["normal"])
+    system_prompt = persona_data["prompt"]
+    
+    # Build conversation contents for Gemini REST API
+    contents = []
+    
+    # Add history
+    for msg in history:
+        contents.append({
+            "role": "user" if msg["role"] == "user" else "model",
+            "parts": [{"text": msg["content"]}]
+        })
+    
+    # Add current message
+    contents.append({
+        "role": "user",
+        "parts": [{"text": current_message}]
+    })
+    
+    log_with_context(
+        logging.INFO,
+        "AI prompt built",
+        action="build_ai_prompt",
+        persona=persona,
+        history_length=len(history),
+        total_messages=len(contents)
+    )
+    
+    return system_prompt, contents
+
+
+def call_gemini_api(system_prompt, contents):
+    """Call Gemini REST API with conversation history."""
+    log_with_context(
+        logging.INFO,
+        "Calling Gemini REST API",
+        action="call_gemini_api",
+        messages_count=len(contents)
+    )
+    
+    try:
+        # Build request payload for Gemini REST API
+        payload = {
+            "contents": contents,
+            "systemInstruction": {
+                "parts": [{"text": system_prompt}]
+            },
+            "generationConfig": {
+                "temperature": 0.9,
+                "maxOutputTokens": 2048
+            }
+        }
+        
+        # Make API request
+        url = f"{GEMINI_API_ENDPOINT}?key={GEMINI_API_KEY}"
+        response = requests.post(url, json=payload, timeout=30)
+        
+        if response.status_code == 200:
+            result = response.json()
+            
+            # Extract text from response
+            if "candidates" in result and len(result["candidates"]) > 0:
+                candidate = result["candidates"][0]
+                if "content" in candidate and "parts" in candidate["content"]:
+                    response_text = candidate["content"]["parts"][0].get("text", "")
+                    
+                    log_with_context(
+                        logging.INFO,
+                        "Gemini API response received",
+                        action="call_gemini_api",
+                        outcome="success",
+                        response_length=len(response_text)
+                    )
+                    
+                    return response_text
+        
+        # If we get here, something went wrong
+        log_with_context(
+            logging.ERROR,
+            "Gemini API unexpected response",
+            action="call_gemini_api",
+            outcome="error",
+            status_code=response.status_code,
+            response_text=response.text[:500]
+        )
+        return None
+        
+    except Exception as e:
+        log_with_context(
+            logging.ERROR,
+            "Gemini API call failed",
+            action="call_gemini_api",
+            outcome="error",
+            error_type=type(e).__name__,
+            error_message=str(e)
+        )
+        return None
+
+
+def handle_ai_chat(chat_id, user_id, username, text):
+    """Handle AI chat conversation."""
+    log_with_context(
+        logging.INFO,
+        "Processing AI chat request",
+        action="handle_ai_chat",
+        user_id=str(user_id),
+        chat_id=str(chat_id),
+        message_length=len(text)
+    )
+    
+    # Check for persona trigger
+    triggered_persona, cleaned_text = detect_persona_trigger(text)
+    
+    # Get user's current persona
+    current_persona = get_user_persona(user_id)
+    
+    # Use triggered persona if detected, otherwise use current
+    active_persona = triggered_persona if triggered_persona else current_persona
+    
+    # Get conversation history
+    history = get_conversation_history(user_id)
+    
+    # Build prompt
+    system_prompt, messages = build_ai_prompt(active_persona, history, cleaned_text)
+    
+    # Call Gemini
+    ai_response = call_gemini_api(system_prompt, messages)
+    
+    if ai_response:
+        # Save user message and response to history
+        # (Skip history for triggered personas to avoid context pollution)
+        if not triggered_persona:
+            append_to_conversation(user_id, "user", cleaned_text)
+            append_to_conversation(user_id, "model", ai_response)
+        
+        # Send response
+        persona_name = PERSONAS[active_persona]["name"]
+        header = f"🤖 *{persona_name}*\n\n" if active_persona != "normal" else ""
+        
+        send_message(chat_id, f"{header}{ai_response}")
+        
+        log_with_context(
+            logging.INFO,
+            "AI chat completed",
+            action="handle_ai_chat",
+            outcome="success",
+            user_id=str(user_id),
+            persona=active_persona,
+            triggered=bool(triggered_persona)
+        )
+    else:
+        send_message(
+            chat_id,
+            "⚠️ Sorry, I couldn't process your request. Please try again."
+        )
+        log_with_context(
+            logging.WARNING,
+            "AI chat failed",
+            action="handle_ai_chat",
+            outcome="error",
+            user_id=str(user_id)
+        )
+
+
+# =======================================
+# Command Handlers
+# =======================================
+
 def handle_start_command(chat_id, username):
     """Handle /start command with interactive buttons."""
     log_with_context(
@@ -1381,24 +1965,33 @@ def handle_help_command(chat_id):
     help_message = """
 *Available Commands*
 
-*File Management:*
+*🤖 AI Chatbot:*
+Just type naturally to chat! No command needed.
+`/mode <persona>` - Switch personality (wick, jarvis, jack)
+`/mode normal` - Exit persona mode (back to standard)
+`/clear` - Reset conversation history
+`/whoami` - Show current mode & stats
+
+*📁 File Management:*
 `/files` - View all uploaded files with action buttons
 `/getfile <number>` - Get download link for a file
 `/scan <number>` - Scan file with VirusTotal
 `/scanurl <url>` - Scan URL for threats
 
-*Text Storage:*
+*📝 Text Storage:*
 `/save <text>` - Save text data
 `/list` - View all saved text entries
 `/delete <number>` - Delete a text entry
 
-*General:*
+*⚙️ General:*
 `/start` - Show welcome screen with quick actions
 `/menu` - Show main menu
 `/help` - Show this help message
 
-*How to use:*
-Simply send me any photo, video, or document to upload it automatically!
+*💡 Tips:*
+• Send photos, videos, or documents to upload automatically
+• Type "Hey John..." for one-time John Wick response
+• Use `/mode` to set persistent AI personality
     """
     
     buttons = [
@@ -1700,7 +2293,7 @@ def handle_scan_command(chat_id, user_id, file_index_str):
             action="handle_scan_command",
             user_id=str(user_id),
             s3_key=s3_key,
-            filename=filename
+            file_name=filename
         )
         response = s3_client.get_object(Bucket=S3_BUCKET_NAME, Key=s3_key)
         file_bytes = response['Body'].read()
@@ -1714,7 +2307,7 @@ def handle_scan_command(chat_id, user_id, file_index_str):
                 action="handle_scan_command",
                 outcome="file_too_large",
                 user_id=str(user_id),
-                filename=filename,
+                file_name=filename,
                 file_size_mb=file_size_mb
             )
             send_message(chat_id, f"*File Too Large*\n\n{file_size_mb:.1f}MB exceeds VirusTotal free tier limit (32MB)")
@@ -1735,7 +2328,7 @@ def handle_scan_command(chat_id, user_id, file_index_str):
             action="handle_scan_command",
             outcome="success",
             user_id=str(user_id),
-            filename=filename
+            file_name=filename
         )
 
     except Exception as e:
@@ -1815,6 +2408,119 @@ def handle_scanurl_command(chat_id, user_id, url):
         send_message(chat_id, f"An error occurred while scanning the URL:\n\n`{str(e)}`")
 
 
+def handle_mode_command(chat_id, user_id, persona):
+    """Handle /mode command to set AI persona."""
+    log_with_context(
+        logging.INFO,
+        "Handling /mode command",
+        action="handle_mode_command",
+        user_id=str(user_id),
+        requested_persona=persona
+    )
+    
+    if not persona or persona.strip() == "":
+        # Show available personas
+        available = "\n".join([f"• `{p}` - {PERSONAS[p]['name']}" for p in PERSONAS.keys()])
+        message = (
+            "*🎭 Available Personas*\n\n"
+            f"{available}\n\n"
+            f"*Usage:* `/mode <persona>`\n"
+            f"*Example:* `/mode wick`\n\n"
+            f"💡 *Tip:* Use `/mode normal` to exit persona mode"
+        )
+        send_message(chat_id, message)
+        return
+    
+    persona = persona.lower().strip()
+    
+    if persona not in PERSONAS:
+        send_message(
+            chat_id,
+            f"❌ Unknown persona: `{persona}`\n\nUse `/mode` to see available personas."
+        )
+        return
+    
+    if set_user_persona(user_id, persona):
+        persona_name = PERSONAS[persona]["name"]
+        
+        # Special message for returning to normal mode
+        if persona == "normal":
+            message = f"✅ Exited persona mode. Back to *{persona_name}*!\n\nNow just chat normally."
+        else:
+            message = f"✅ Persona set to *{persona_name}*\n\nNow just chat normally!\n\n💡 Use `/mode normal` to exit this mode."
+        
+        send_message(chat_id, message)
+        log_with_context(
+            logging.INFO,
+            "Mode command completed",
+            action="handle_mode_command",
+            outcome="success",
+            user_id=str(user_id),
+            persona=persona
+        )
+    else:
+        send_message(chat_id, "⚠️ Failed to set persona. Please try again.")
+
+
+def handle_clear_command(chat_id, user_id):
+    """Handle /clear command to reset conversation history."""
+    log_with_context(
+        logging.INFO,
+        "Handling /clear command",
+        action="handle_clear_command",
+        user_id=str(user_id)
+    )
+    
+    if clear_conversation_history(user_id):
+        send_message(
+            chat_id,
+            "🧹 *Conversation cleared!*\n\nYour chat history has been reset.\nPersona settings are preserved."
+        )
+        log_with_context(
+            logging.INFO,
+            "Clear command completed",
+            action="handle_clear_command",
+            outcome="success",
+            user_id=str(user_id)
+        )
+    else:
+        send_message(chat_id, "⚠️ Failed to clear conversation. Please try again.")
+
+
+def handle_whoami_command(chat_id, user_id):
+    """Handle /whoami command to show current settings."""
+    log_with_context(
+        logging.INFO,
+        "Handling /whoami command",
+        action="handle_whoami_command",
+        user_id=str(user_id)
+    )
+    
+    persona = get_user_persona(user_id)
+    history = get_conversation_history(user_id)
+    persona_name = PERSONAS[persona]["name"]
+    
+    message = (
+        f"*👤 Your Profile*\n\n"
+        f"🎭 *Active Persona:* {persona_name} (`{persona}`)\n"
+        f"💬 *Messages in History:* {len(history)}\n"
+        f"📊 *Max History:* {MAX_CONVERSATION_HISTORY}\n\n"
+        f"💡 *Tip:* Use `/mode` to change persona or `/clear` to reset history."
+    )
+    
+    send_message(chat_id, message)
+    
+    log_with_context(
+        logging.INFO,
+        "Whoami command completed",
+        action="handle_whoami_command",
+        outcome="success",
+        user_id=str(user_id),
+        persona=persona,
+        messages_count=len(history)
+    )
+
+
 def handle_message(text, chat_id, user_id, username):
     """Route messages to appropriate handlers based on command."""
     # Extract command and arguments
@@ -1854,7 +2560,14 @@ def handle_message(text, chat_id, user_id, username):
         handle_scanurl_command(chat_id, user_id, args)
     elif command == "/menu":
         handle_menu_command(chat_id, user_id)
-    else:
+    elif command == "/mode":
+        handle_mode_command(chat_id, user_id, args)
+    elif command == "/clear":
+        handle_clear_command(chat_id, user_id)
+    elif command == "/whoami":
+        handle_whoami_command(chat_id, user_id)
+    elif command.startswith("/"):
+        # Unknown command
         log_with_context(
             logging.INFO,
             "Unknown command received",
@@ -1864,6 +2577,16 @@ def handle_message(text, chat_id, user_id, username):
             command=command
         )
         send_message(chat_id, f"Unknown command: `{command}`\n\nUse `/help` to see available commands.")
+    else:
+        # Not a command - send to AI chatbot
+        log_with_context(
+            logging.INFO,
+            "Non-command text - routing to AI chat",
+            action="handle_message",
+            user_id=str(user_id),
+            text_length=len(text)
+        )
+        handle_ai_chat(chat_id, user_id, username, text)
 
 
 def handle_callback_query(callback_query):
@@ -2088,7 +2811,7 @@ def handle_delete_file(chat_id, user_id, file_index_str):
             user_id=str(user_id),
             s3_bucket=S3_BUCKET_NAME,
             s3_key=s3_key,
-            filename=filename
+            file_name=filename
         )
 
         send_message(chat_id, f"*File Deleted*\n\n`{filename}` has been deleted successfully.")

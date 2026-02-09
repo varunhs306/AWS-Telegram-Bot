@@ -19,6 +19,12 @@ variable "virustotal_api_key" {
   sensitive   = true
 }
 
+variable "gemini_api_key" {
+  description = "Google Gemini API Key"
+  type        = string
+  sensitive   = true
+}
+
 variable "tags" {
   description = "Common tags"
   type        = map(string)
