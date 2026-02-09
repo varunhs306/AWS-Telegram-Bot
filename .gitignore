@@ -6,3 +6,5 @@ tfplan
 .venv/
 terraform.tfvars
 .env
+verify_aws_resources.py
+nul

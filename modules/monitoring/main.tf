@@ -87,3 +87,18 @@ resource "aws_cloudwatch_metric_alarm" "lambda_duration" {
 
   tags = var.tags
 }
+
+# Cleanup orphaned log groups during destroy
+resource "null_resource" "cleanup_log_group" {
+  # This provisioner runs ONLY during destroy to clean up orphaned log groups
+  provisioner "local-exec" {
+    when    = destroy
+    command = "python ${path.module}/cleanup.py /aws/lambda/${self.triggers.function_name} || exit 0"
+  }
+
+  triggers = {
+    function_name = var.function_name
+  }
+
+  depends_on = [aws_cloudwatch_log_group.lambda]
+}

@@ -43,6 +43,23 @@ data "aws_iam_role" "lab_role" {
 }
 
 # =======================================
+# Monitoring Module (Create log group BEFORE Lambda)
+# =======================================
+module "monitoring" {
+  source = "./modules/monitoring"
+
+  function_name      = "telegrambotfunction"
+  environment        = var.environment
+  log_retention_days = 14
+  metric_namespace   = "TelegramBot/Lambda"
+
+  # Optional: Add SNS topic ARN for email alerts
+  # alarm_sns_topic_arn = aws_sns_topic.alerts.arn
+
+  tags = local.common_tags
+}
+
+# =======================================
 # Lambda Module
 # =======================================
 module "lambda" {
@@ -52,7 +69,7 @@ module "lambda" {
   role_arn      = data.aws_iam_role.lab_role.arn
   handler       = "index.lambda_handler"
   runtime       = "python3.13"
-  timeout       = 60
+  timeout       = 120
   source_dir    = "./python"
 
   environment_variables = {
@@ -64,6 +81,9 @@ module "lambda" {
   }
 
   tags = local.common_tags
+
+  # Ensure log group is created before Lambda
+  depends_on = [module.monitoring]
 }
 
 # =======================================
@@ -95,21 +115,4 @@ module "webhook_setter" {
 
   # Ensure API Gateway is ready before setting webhook
   depends_on = [module.api_gateway]
-}
-
-# =======================================
-# Monitoring Module
-# =======================================
-module "monitoring" {
-  source = "./modules/monitoring"
-
-  function_name      = module.lambda.function_name
-  environment        = var.environment
-  log_retention_days = 14
-  metric_namespace   = "TelegramBot/Lambda"
-
-  # Optional: Add SNS topic ARN for email alerts
-  # alarm_sns_topic_arn = aws_sns_topic.alerts.arn
-
-  tags = local.common_tags
 }

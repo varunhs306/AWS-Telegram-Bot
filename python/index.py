@@ -1164,13 +1164,15 @@ def scan_file_with_virustotal(file_bytes, filename):
             analysis_id=analysis_id
         )
 
-        # Poll for analysis results (max 40 seconds, checking every 8 seconds)
+        # Poll for analysis results (max 96 seconds, checking every 8 seconds)
         analysis_url = f"{VIRUSTOTAL_API}/analyses/{analysis_id}"
-        max_attempts = 5
+        max_attempts = 12
         wait_time = 8  # seconds between polls
 
         for attempt in range(max_attempts):
-            time.sleep(wait_time)
+            # Don't sleep before first check - file might already be analyzed
+            if attempt > 0:
+                time.sleep(wait_time)
 
             log_with_context(
                 logging.INFO,
@@ -1220,18 +1222,21 @@ def scan_file_with_virustotal(file_bytes, filename):
                     "cached": False
                 }
 
-        # Timeout waiting for results
+        # Timeout waiting for results - provide link to check manually
         log_with_context(
             logging.WARNING,
             "VirusTotal scan timeout",
             action="virustotal_scan_file",
             outcome="timeout",
             file_name=filename,
-            timeout_seconds=max_attempts * wait_time
+            timeout_seconds=max_attempts * wait_time,
+            file_hash=file_hash
         )
         return {
             "success": False,
-            "error": "Scan timeout - analysis still in progress. Try checking again in a few minutes."
+            "error": f"Analysis is taking longer than usual. Your file has been uploaded to VirusTotal and is currently being scanned.\n\nPlease wait a few minutes and check the results here:\nhttps://www.virustotal.com/gui/file/{file_hash}",
+            "scan_id": file_hash,
+            "timeout": True
         }
 
     except requests.exceptions.RequestException as e:
@@ -1376,7 +1381,12 @@ def scan_url_with_virustotal(url):
 def format_scan_results(scan_result, filename_or_url, file_index=None):
     """Format scan results for Telegram message (files or URLs). Returns (message, keyboard)"""
     if not scan_result.get('success'):
-        return (f"*Scan Failed*\n\nTarget: `{filename_or_url}`\nError: {scan_result.get('error', 'Unknown error')}", None)
+        # Check if it's a timeout (scan in progress) vs actual error
+        if scan_result.get('timeout'):
+            header = "*Scan In Progress*"
+        else:
+            header = "*Scan Failed*"
+        return (f"{header}\n\nTarget: `{filename_or_url}`\n\n{scan_result.get('error', 'Unknown error')}", None)
 
     malicious = scan_result['malicious']
     suspicious = scan_result['suspicious']
@@ -2314,7 +2324,7 @@ def handle_scan_command(chat_id, user_id, file_index_str):
             return
 
         # Scan with VirusTotal
-        send_message(chat_id, f"Scanning with VirusTotal...\n\n_This may take up to 40 seconds._")
+        send_message(chat_id, f"Scanning with VirusTotal...\n\n_This may take up to 90 seconds. Larger files may take longer - you'll get a link to check results if needed._")
 
         scan_result = scan_file_with_virustotal(file_bytes, filename)
 
